@@ -1,0 +1,7 @@
+Package {
+    name: "wasi"
+    src: "."
+    deps: [Dep { name: "nats", source: .Path { path: "../nats" } }]
+    caps: []
+    ffi: Ffi { symbols: ["$$root#*", "wasi:*", "[export]wasi:http/handler@0.3.2#*", "realloc", "free", "memcpy", "memmove"] }
+}

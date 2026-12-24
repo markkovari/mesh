@@ -1,0 +1,97 @@
+/// Memory and waiting: what every component built on the canonical ABI needs.
+namespace wasi
+
+@repr(C)
+pub struct Pair { pub a: u32, pub b: u32 }
+/// Room for any result used here; all zero is `ok` with zero values, and an empty option.
+@repr(C)
+pub struct Out { pub a: u64, pub b: u64, pub c: u64, pub d: u64, pub e: u64 }
+
+pub extern service Heap {
+    fn realloc(at: u32, size: u32) -> u32 = "realloc";
+    fn free(at: u32) = "free";
+    fn put(to: u32, from: [u8]) -> u32 = "memcpy";
+    fn take(@ptr mut to: [u8], from: u32, n: u32) -> u32 = "memmove";
+}
+
+pub extern service Task {
+    fn set_new() -> u32 = "$$root#[waitable-set-new]";
+    fn set_wait(set: u32, mut event: Pair) -> u32 = "$$root#[waitable-set-wait]";
+    fn set_drop(set: u32) = "$$root#[waitable-set-drop]";
+    fn join(waitable: u32, set: u32) = "$$root#[waitable-join]";
+    fn subtask_drop(task: u32) = "$$root#[subtask-drop]";
+}
+
+pub extern service Env {
+    fn all(mut out: Pair) = "wasi:cli/environment@0.3.2#get-environment";
+}
+
+const BLOCKED: u32 = 0xffff_ffff
+/// The subtask state in which its result has been written.
+const RETURNED: u32 = 2
+
+pub fn pair() -> Pair { Pair { a: 0, b: 0 } }
+pub fn out() -> Out { Out { a: 0, b: 0, c: 0, d: 0, e: 0 } }
+pub fn low(x: u64) -> u32 { (x & 0xffff_ffff).to_u32() }
+pub fn high(x: u64) -> u32 { (x >> 32).to_u32() }
+
+/// Waits for one event on `waitable` and returns its payload.
+fn event_on(waitable: u32) -> u32 needs { Task } {
+    let set = Task.set_new()
+    Task.join(waitable, set)
+    let event = pair()
+    Task.set_wait(set, mut event)
+    Task.join(waitable, 0)
+    Task.set_drop(set)
+    event.b
+}
+
+/// A copy's final `count << 4 | status`; waits when the peer was not ready. Status 0 is still open.
+pub fn settle(code: u32, waitable: u32) -> u32 needs { Task } { if code == BLOCKED { event_on(waitable) } else { code } }
+
+/// Waits until an async call, whose lowered result is `started`, has returned.
+pub fn finish(started: u32) needs { Task } {
+    let state = started & 15
+    let task = started >> 4
+    if task == 0 { return }
+    while state != RETURNED { state = event_on(task) }
+    Task.subtask_drop(task)
+}
+
+/// Copies bytes this component was handed, and frees them.
+pub fn owned(at: u32, len: u32) -> std.bytes.Bytes needs { Heap } {
+    let to = std.bytes.Bytes.zeroed(len.to_u64())
+    if len != 0 {
+        Heap.take(mut to.slice_mut(0, len.to_u64()), at, len)
+        Heap.free(at)
+    }
+    to
+}
+
+/// A copy whose owner frees it; 0 when empty.
+pub fn lend(bytes: [u8]) -> u32 needs { Heap } {
+    if bytes.len == 0 { return 0 }
+    let at = Heap.realloc(0, bytes.len.to_u32())
+    Heap.put(at, bytes)
+    at
+}
+
+/// The little-endian word at `at`.
+pub fn word(bytes: [u8], at: u64) -> u32 {
+    let r = std.bytes.Reader.new(bytes[at..at + 4])
+    r.u32_le() ?? 0
+}
+
+/// An environment variable, empty when unset.
+pub fn env(name: [u8]) -> std.bytes.Bytes needs { Heap, Env } {
+    let list = pair()
+    Env.all(mut list)
+    let found = std.bytes.Bytes.new()
+    let rows = owned(list.a, list.b * 16)
+    for i in 0..list.b.to_u64() {
+        let key = owned(word(rows, i * 16), word(rows, i * 16 + 4))
+        let value = owned(word(rows, i * 16 + 8), word(rows, i * 16 + 12))
+        if std.bytes.cmp(key, name) is .Equal { found = value }
+    }
+    found
+}

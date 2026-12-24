@@ -1,0 +1,215 @@
+/// A NATS connection over WASI sockets, configured by NATS_ADDR (default 127.0.0.1:4222) and NATS_TOKEN.
+namespace wasi
+
+pub extern service Random { fn next() -> u64 = "wasi:random/random@0.3.2#get-random-u64"; }
+
+pub extern service Tcp {
+    fn create(family: u32, mut out: Out) = "wasi:sockets/types@0.3.2#[static]tcp-socket.create";
+    fn connect(socket: u32, v6: u32, port: u32, a: u32, b: u32, c: u32, d: u32, x5: u32, x6: u32, x7: u32, x8: u32, x9: u32, x10: u32, mut out: Out) = "wasi:sockets/types@0.3.2#[method]tcp-socket.connect";
+    fn drop(socket: u32) = "wasi:sockets/types@0.3.2#[resource-drop]tcp-socket";
+    fn out_new() -> u64 = "wasi:sockets/types@0.3.2#[stream-new-0][method]tcp-socket.send";
+    fn send(socket: u32, bytes: u32) -> u32 = "wasi:sockets/types@0.3.2#[method]tcp-socket.send";
+    fn out_write(writable: u32, from: [u8]) -> u32 = "wasi:sockets/types@0.3.2#[async-lower][stream-write-0][method]tcp-socket.send";
+    fn out_drop(writable: u32) = "wasi:sockets/types@0.3.2#[stream-drop-writable-0][method]tcp-socket.send";
+    fn sent_drop(sent: u32) = "wasi:sockets/types@0.3.2#[future-drop-readable-1][method]tcp-socket.send";
+    fn receive(socket: u32, mut out: Pair) = "wasi:sockets/types@0.3.2#[method]tcp-socket.receive";
+    fn in_read(readable: u32, mut into: [u8]) -> u32 = "wasi:sockets/types@0.3.2#[async-lower][stream-read-0][method]tcp-socket.receive";
+    fn in_drop(readable: u32) = "wasi:sockets/types@0.3.2#[stream-drop-readable-0][method]tcp-socket.receive";
+    fn received_drop(received: u32) = "wasi:sockets/types@0.3.2#[future-drop-readable-1][method]tcp-socket.receive";
+}
+
+/// An open connection; `up` turns false once it is unusable. Every link ends in `Link.close`.
+pub struct Link {
+    pub up: bool,
+    socket: u32,
+    output: u32,
+    sent: u32,
+    input: u32,
+    received: u32,
+    /// Bytes read and not yet consumed: the frame `next` returned points into it.
+    pub buf: std.bytes.Bytes,
+    chunk: std.bytes.Bytes,
+}
+
+/// `a.b.c.d:port`; the port is 0 when malformed.
+struct Addr { ip: [u32; 4], port: u32 }
+
+fn addr(text: [u8]) -> Addr {
+    let to = Addr { ip: [0; 4], port: 0 }
+    let at: u64 = 0
+    for i in 0..4 {
+        let end = text.find_byte(at, text.len, if i == 3 { ':' } else { '.' })
+        if end == text.len || end == at { return to }
+        let part = nats.number(text[at..end])
+        if part > 255 { return to }
+        to.ip[i] = part.to_u32()
+        at = end + 1
+    }
+    let port = nats.number(text[at..text.len])
+    if port < 65536 { to.port = port.to_u32() }
+    to
+}
+
+pub fn Link.open() -> Link needs { Heap, Env, Task, Tcp } {
+    let link = Link.empty()
+    let text = env("NATS_ADDR")
+    let to = addr(if text.len() == 0 { "127.0.0.1:4222" } else { text.view_of() })
+    if to.port == 0 { return link }
+    let made = out()
+    Tcp.create(0, mut made)
+    if made.a & 255 != 0 { return link }
+    let joined = out()
+    Tcp.connect(high(made.a), 0, to.port, to.ip[0], to.ip[1], to.ip[2], to.ip[3], 0, 0, 0, 0, 0, 0, mut joined)
+    if joined.a & 255 != 0 {
+        Tcp.drop(high(made.a))
+        return link
+    }
+    link.socket = high(made.a)
+    let ends = Tcp.out_new()
+    link.output = high(ends)
+    link.sent = Tcp.send(link.socket, low(ends))
+    let input = pair()
+    Tcp.receive(link.socket, mut input)
+    link.input = input.a
+    link.received = input.b
+    link.up = true
+    let hello = std.bytes.Bytes.new()
+    nats.connect(mut hello, env("NATS_TOKEN"))
+    link.send(hello)
+    link
+}
+
+pub fn Link.send(mut link: Link, bytes: [u8]) needs { Task, Tcp } {
+    let at: u64 = 0
+    while link.up && at < bytes.len {
+        let done = settle(Tcp.out_write(link.output, bytes[at..bytes.len]), link.output)
+        at += (done >> 4).to_u64()
+        if done & 15 != 0 && at < bytes.len { link.up = false }
+    }
+}
+
+/// Waits for more bytes.
+fn Link.fill(mut link: Link) needs { Task, Tcp } {
+    let got = settle(Tcp.in_read(link.input, mut link.chunk.slice_mut(0, 16384)), link.input)
+    link.buf.push_bytes(link.chunk.view_range(0, (got >> 4).to_u64()))
+    if got & 15 != 0 { link.up = false }
+}
+
+/// The next message, a `Partial` frame once the link is down. Drop it with `link.buf.consume(frame.end)`.
+pub fn Link.next(mut link: Link) -> nats.Frame needs { Task, Tcp } {
+    loop {
+        let f = nats.parse(link.buf)
+        if f.kind is .Msg || !link.up { return f }
+        if f.kind is .Partial {
+            link.fill()
+        } else {
+            if f.kind is .Err { link.up = false }
+            if f.kind is .Ping { link.send("PONG\r\n") }
+            link.buf.consume(f.end)
+        }
+    }
+}
+
+pub fn Link.close(mut link: Link) needs { Tcp } {
+    link.up = false
+    if link.socket == 0 { return }
+    Tcp.out_drop(link.output)
+    Tcp.sent_drop(link.sent)
+    Tcp.in_drop(link.input)
+    Tcp.received_drop(link.received)
+    Tcp.drop(link.socket)
+    link.socket = 0
+}
+
+/// An answer to a request; `ok` is false when NATS could not be reached or refused.
+pub struct Answer { pub ok: bool, pub headers: std.bytes.Bytes, pub body: std.bytes.Bytes }
+
+/// Where an instance keeps its idle link between calls: Blood has no globals. The linker puts the stack first, so these
+/// are the last bytes before a stack overflow traps, and they start as zero.
+/// shortcut: relies on `--stack-first`, move it to a global when Blood has them.
+const IDLE: u32 = 16
+const IDLE_SIZE: u32 = 20
+
+fn Link.empty() -> Link { Link { up: false, socket: 0, output: 0, sent: 0, input: 0, received: 0, buf: std.bytes.Bytes.new(), chunk: std.bytes.Bytes.zeroed(16384) } }
+
+/// Whether the server still answers.
+fn Link.alive(mut link: Link) -> bool needs { Task, Tcp } {
+    link.send("PING\r\n")
+    while link.up {
+        let f = nats.parse(link.buf)
+        if f.kind is .Partial { link.fill() } else {
+            let pong = nats.starts(link.buf, 0, "PONG")
+            if f.kind is .Ping { link.send("PONG\r\n") }
+            link.buf.consume(f.end)
+            if pong { return true }
+        }
+    }
+    false
+}
+
+/// The idle link if it still works, else a new one. Checking first means a request is never sent twice.
+fn Link.take() -> Link needs { Heap, Env, Task, Tcp } {
+    let raw = std.bytes.Bytes.zeroed(IDLE_SIZE.to_u64())
+    Heap.take(mut raw.slice_mut(0, IDLE_SIZE.to_u64()), IDLE, IDLE_SIZE)
+    if word(raw, 0) == 0 { return Link.open() }
+    Heap.put(IDLE, std.bytes.Bytes.zeroed(IDLE_SIZE.to_u64()))
+    let link = Link.empty()
+    link.up = true
+    link.socket = word(raw, 0)
+    link.output = word(raw, 4)
+    link.sent = word(raw, 8)
+    link.input = word(raw, 12)
+    link.received = word(raw, 16)
+    if link.alive() { return link }
+    link.close()
+    Link.open()
+}
+
+/// Keeps a link that is between messages for the next call, and closes any other.
+fn Link.keep(mut link: Link) needs { Heap, Tcp } {
+    if !link.up || link.buf.len() != 0 {
+        link.close()
+        return
+    }
+    let raw = std.bytes.Bytes.new()
+    for handle in [link.socket, link.output, link.sent, link.input, link.received] { raw.push_u32_le(handle) }
+    let _ = Heap.put(IDLE, raw)
+}
+
+/// Sends one message and waits for its reply.
+pub fn request(subject: [u8], headers: [u8], body: [u8]) -> Answer needs { Heap, Env, Random, Task, Tcp } {
+    let answer = Answer { ok: false, headers: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() }
+    let link = Link.take()
+    let inbox = std.bytes.Bytes.new()
+    inbox.push_bytes("_INBOX.")
+    inbox.push_u64(Random.next())
+    inbox.push_u64(Random.next())
+    let text = std.bytes.Bytes.new()
+    // Never reuse an id on a kept link: the server removes a finished subscription after delivering its message, and until
+    // then ignores a new one with the same id, so the reply would be lost.
+    let sid = Random.next()
+    nats.subscribe(mut text, inbox, "", sid)
+    // The subscription ends with its first message.
+    text.push_bytes("UNSUB ")
+    text.push_u64(sid)
+    text.push_bytes(" 1\r\n")
+    nats.publish(mut text, subject, inbox, headers, body)
+    link.send(text)
+    let f = link.next()
+    if f.kind is .Msg {
+        answer.ok = true
+        answer.headers.push_bytes(link.buf.view_range(f.headers.0, f.headers.1))
+        answer.body.push_bytes(link.buf.view_range(f.body.0, f.body.1))
+        link.buf.consume(f.end)
+    }
+    link.keep()
+    answer
+}
+
+test "addresses are checked" {
+    let a = addr("10.0.0.7:4222")
+    assert a.port == 4222 && a.ip[0] == 10 && a.ip[3] == 7
+    assert addr("localhost:4222").port == 0
+    assert addr("1.2.3.4").port == 0
+    assert addr("1.2.3.400:1").port == 0
+}
