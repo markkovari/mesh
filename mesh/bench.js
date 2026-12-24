@@ -1,4 +1,4 @@
-// Driven by bench.py: APPS=a0,a1,.. SIZE=bytes OP=get|put VUS TIME BASE=host:port
+// Driven by build/e2e apps: APPS=a0,a1,.. SIZE=bytes OP=get|put VUS TIME BASE=host:port
 import http from "k6/http";
 
 const { OP, BASE } = __ENV, apps = __ENV.APPS.split(","), size = Number(__ENV.SIZE), body = "x".repeat(size);

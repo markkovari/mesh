@@ -1,0 +1,231 @@
+namespace e2e
+
+struct Row { table: str, label: str, clients: u64, op: str, size: u64, rps: f64, med: f64, p99: f64, failed: u64, total: u64 }
+
+fn seconds(ms: Option<u64>) -> str { if ms is .Some(n) { "${n / 1000}.${n % 1000 / 100}s" } else { "failed" } }
+
+/// With two decimals.
+fn hundredths(x: f64) -> str {
+    let n = (x * 100.0 + 0.5).to_u64()
+    "${n / 100}.${n / 10 % 10}${n % 10}"
+}
+fn whole(x: f64) -> u64 { (x + 0.5).to_u64() }
+
+fn median(all: Vec<f64>) -> f64 {
+    let v = all.clone()
+    v.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else { if a > b { .Greater } else { .Equal } } }
+    if v.len() == 0 { return 0.0 }
+    let mid = v.len() / 2
+    if v.len() % 2 == 1 { v[mid] } else { (v[mid - 1] + v[mid]) / 2.0 }
+}
+
+/// Hundredths of a second in what `ps` calls time: 1:02.34, or 01:02:03.
+fn cpu_time(time: str) -> u64 {
+    let parts = std.text.split(time, ".")
+    let whole: u64 = 0
+    for p in std.text.split(parts[0], ":") { whole = whole * 60 + nats.number(p) }
+    whole * 100 + if parts.len() > 1 { nats.number(parts[1]) } else { 0 }
+}
+
+struct Usage { mb: u64, cpu: u64 }
+
+fn Rig.usage(r: Rig, name: str) -> Usage needs { std.sys.Process } {
+    let words: Vec<str> = []
+    for w in std.text.split(std.text.trim(sh("ps -o rss=,time= -p ${r.pids.lookup(name) ?? 0}").out), " ") { if w != "" { words.push(w.clone()) } }
+    if words.len() != 2 { return Usage { mb: 0, cpu: 0 } }
+    Usage { mb: nats.number(words[0]) / 1024, cpu: cpu_time(words[1]) }
+}
+fn Rig.memory(r: Rig) -> u64 needs { std.sys.Process } { r.usage("host1").mb + r.usage("host2").mb + r.usage("host3").mb }
+
+fn Rig.messages(r: Rig) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let page = answer(ask(r.at(14271), "GET", "nats", "/varz", ""), 5000)
+    try { std.json.Cursor.new(page.body.view_of()).field("in_msgs")?.as_u64()? } catch { std.json.Bad { .. } => 0 }
+}
+
+/// Changes PREFIX0.. up to the second number; no image removes them.
+fn Rig.range(r: Rig, prefix: str, from: u64, to: u64, image: str) needs { std.sys.Net, std.sys.Clock } {
+    let all: Vec<Entry> = []
+    for i in from..to { all.push(Entry { key: "${prefix}${i}", value: if image == "" { .None } else { .Some(r.app(image, "")) } }) }
+    r.put(all)
+}
+
+fn Rig.on_third(r: Rig, alone: bool) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    let routed = r.routed()
+    for name in routed.keys_view() { if routed.get_view(name) is .Some(urls) && urls.contains(r.host_url(3)) && (!alone || urls.len() == 1) { n += 1 } }
+    n
+}
+
+fn bench_scheduler(mut r: Rig, counts: Vec<u64>) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Broken } {
+    r.push("blood:1", "build/kv_blood.wasm")?
+    r.push("blood:2", "build/kv_rust.wasm")?
+    let have: u64 = 0
+    for n in counts {
+        let added = n - have
+        r.range("a", have, n, "blood:1")
+        let deploy = until("deploy", 90000) { r.routed().len() == n }
+        have = n
+        pause(4000)
+        let cpu = r.usage("scheduler").cpu
+        let sent = r.messages()
+        let start = std.sys.Clock.now()
+        pause(6000)
+        let took = (std.sys.Clock.now() - start) / MS
+        let idle = (r.usage("scheduler").cpu - cpu) * 10000 / took
+        let traffic = (r.messages() - sent) * 1000 / took
+        let ones: Vec<f64> = []
+        for i in 0..5 {
+            start = std.sys.Clock.now()
+            r.range("one", i, i + 1, "blood:1")
+            until("one", 90000) { r.code("one${i}", "/") == 400 }
+            ones.push(((std.sys.Clock.now() - start) / MS).to_f64() / 1000.0)
+        }
+        r.range("one", 0, 5, "")
+        until("one removed", 90000) { r.routed().len() == n }
+        pause(4000)
+        let moved = r.on_third(false)
+        r.end("host3", 9)
+        let failover = until("failover", 90000) { r.routed().len() == n && r.on_third(false) == 0 }
+        r.host(3)?
+        let back = until("rebalance", 90000) { r.on_third(true) == moved }
+        pause(4000)
+        let most: f64 = 0.0
+        for o in ones { if o > most { most = o } }
+        say("${n} apps: ${seconds(deploy)} to deploy the last ${added}; one more app answers after ${hundredths(median(ones))}s (max ${hundredths(most)}); host lost with ${moved} apps, rerouted after ${seconds(failover)}, back in place after ${seconds(back)}; idle scheduler ${idle / 10}.${idle % 10}% of a core, ${r.usage("scheduler").mb} MB, ${traffic} NATS msg/s; hosts ${r.usage("host1").mb}, ${r.usage("host2").mb}, ${r.usage("host3").mb} MB")
+    }
+    let old: Set<str> = Set.new()
+    for p in r.placements() { let _ = old.insert(p.clone()) }
+    r.range("a", 0, have, "blood:2")
+    let updated = until("update", 90000) {
+        let now = r.placements()
+        let left = false
+        for p in now { if old.contains(p) { left = true } }
+        !left && now.len() == have
+    }
+    say("all ${have} apps updated, old versions gone after ${seconds(updated)}")
+    r.range("a", 0, have, "")
+    say("all removed after ${seconds(until("removal", 90000) { r.routed().len() == 0 })}")
+}
+
+fn cell(mut rows: Vec<Row>, table: str, label: str, names: Vec<str>, size: u64, op: str, clients: u64, base: str) needs { std.sys.Process } fails { Broken } {
+    let out = must("APPS=${std.text.join(names, ",")} SIZE=${size} OP=${op} VUS=${clients} TIME=1500ms BASE=${base} k6 run -q mesh/bench.js")?
+    try {
+        let c = std.json.Cursor.new(out)
+        rows.push(Row { table: table.clone(), label: label.clone(), clients: clients, op: op.clone(), size: size, rps: c.field("rps")?.as_f64()?, med: c.field("med")?.as_f64()?, p99: c.field("p99")?.as_f64()?, failed: c.field("failed")?.as_u64()?, total: c.field("total")?.as_u64()? })
+    } catch { std.json.Bad { .. } => fail Broken { why: "k6 answered: ${out}" } }
+}
+
+fn Rig.deploy(r: Rig, names: Vec<str>, image: str, copies: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let all: Vec<Entry> = []
+    for n in names { all.push(Entry { key: n.clone(), value: .Some(r.app(image, "'copies':${copies}")) }) }
+    r.put(all)
+    until("deploy", 90000) {
+        let routed = r.routed()
+        let done = true
+        for n in names { if (routed.get_cloned(n) ?? []).len() != copies { done = false } }
+        done
+    }
+    pause(1000)
+}
+
+fn named(prefix: str, from: u64, to: u64) -> Vec<str> {
+    let all: Vec<str> = []
+    for i in from..to { all.push("${prefix}${i}") }
+    all
+}
+
+/// What is measured is written even when a later step breaks.
+fn bench_apps(mut r: Rig, out: str) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Broken } {
+    let rows: Vec<Row> = []
+    let went = try measure(mut r, mut rows)
+    let csv = "table,label,clients,op,size,rps,med,p99,failed,total\n"
+    for w in rows { csv = "${csv}${w.table},\"${w.label}\",${w.clients},${w.op},${w.size},${w.rps},${w.med},${w.p99},${w.failed},${w.total}\n" }
+    if (try std.sys.write_text(out, csv)) is .Err(_) { fail Broken { why: "cannot write ${out}" } }
+    let done: Set<str> = Set.new()
+    for w in rows {
+        let cell = "${w.table} ${w.label} ${w.clients} ${w.op} ${w.size}"
+        if !done.insert(cell.clone()) { continue }
+        let rps: Vec<f64> = []
+        let med: Vec<f64> = []
+        let p99: Vec<f64> = []
+        let each: Vec<str> = []
+        let failed: u64 = 0
+        let total: u64 = 0
+        for o in rows {
+            if "${o.table} ${o.label} ${o.clients} ${o.op} ${o.size}" != cell { continue }
+            rps.push(o.rps)
+            med.push(o.med)
+            p99.push(o.p99)
+            each.push("${whole(o.rps)}")
+            failed += o.failed
+            total += o.total
+        }
+        say("${cell} | ${whole(median(rps))} rps [${std.text.join(each, ", ")}] median ${hundredths(median(med))} ms, p99 ${hundredths(median(p99))} ms, failed ${failed}/${total}")
+    }
+    went?
+}
+
+fn measure(mut r: Rig, mut rows: Vec<Row>) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Broken } {
+    for lang in ["blood", "rust", "ts"] { r.push("${lang}:1", "build/kv_${lang}.wasm")? }
+    // Real apps differ; the same component 50 times shares its compiled code.
+    let empty = r.memory()
+    r.deploy(named("m", 0, 50), "blood:1", 1)
+    say("hosts: ${empty} MB empty, ${r.memory()} MB with 50 copies of one component")
+    r.range("m", 0, 50, "")
+    until("removal", 90000) { r.routed().len() == 0 }
+    let wasm = try { std.sys.Fs.read("build/kv_blood.wasm")? } catch { std.sys.IoError { .. } => fail Broken { why: "no build/kv_blood.wasm" } }
+    for i in 0..50 {
+        // A custom section named "uniq".
+        let one = wasm.clone()
+        one.push(0)
+        one.push(37)
+        one.push(4)
+        let name: Vec<u8> = ['u', 'n', 'i', 'q']
+        for b in name { one.push(b) }
+        let hash = std.crypto.sha256("${i}")
+        for k in 0..32 { one.push(hash[k]) }
+        if (try std.sys.Fs.write("${r.work}/unique.wasm", one)) is .Err(_) { fail Broken { why: "cannot write unique.wasm" } }
+        r.push("unique${i}:1", "${r.work}/unique.wasm")?
+    }
+    for h in 1..4 {
+        r.end("host${h}", 15)
+        r.host(h)?
+    }
+    pause(5000)
+    empty = r.memory()
+    for i in 0..50 { r.set("m${i}", r.app("unique${i}:1", "")) }
+    until("deploy", 90000) { r.routed().len() == 50 }
+    say("hosts: ${empty} MB empty, ${r.memory()} MB with 50 different ones")
+    r.range("m", 0, 50, "")
+    until("removal", 90000) { r.routed().len() == 0 }
+
+    let web = r.web()
+    let have: u64 = 0
+    for count in [1u64, 10, 50] {
+        r.deploy(named("a", have, count), "blood:1", 1)
+        have = count
+        for _ in 0..3 { for size in [100u64, 100_000, 500_000] { for op in ["get", "put"] { cell(mut rows, "size", "${count} apps", named("a", 0, count), size, op, 32, web)? } } }
+    }
+    for lang in ["rust", "ts"] { r.deploy(named(lang, 0, 10), "${lang}:1", 1) }
+    for _ in 0..3 {
+        for size in [100u64, 100_000] {
+            for op in ["get", "put"] { for lang in ["blood", "rust", "ts"] { cell(mut rows, "language", lang, named(if lang == "blood" { "a" } else { lang }, 0, 10), size, op, 32, web)? } }
+        }
+    }
+    let direct = ""
+    for copies in 1..4 {
+        r.deploy(["a0"], "blood:1", copies)
+        if copies == 1 { for url in r.homes("a0") { direct = std.text.replace(url, "http://", "") } }
+        for _ in 0..3 {
+            for clients in [1u64, 8, 32, 128] { cell(mut rows, "copies", "${copies} copies", ["a0"], 100, "get", clients, web)? }
+            if copies == 1 { for clients in [1u64, 32] { cell(mut rows, "copies", "1 copy, no proxy", ["a0"], 100, "get", clients, direct)? } }
+        }
+    }
+}
+
+test "numbers" {
+    assert cpu_time("1:02.34") == 6234 && cpu_time("01:02:03") == 372300
+    assert hundredths(1.005) == "1.01" || hundredths(1.005) == "1.00"
+    assert hundredths(12.3) == "12.30" && median([3.0, 1.0, 2.0]) == 2.0 && median([1.0, 2.0]) == 1.5
+    assert seconds(.Some(2150)) == "2.1s" && seconds(.None) == "failed"
+}

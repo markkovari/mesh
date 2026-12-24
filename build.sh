@@ -38,8 +38,10 @@ for n in blood rust ts; do
 done
 (cd mesh/node && "$root/toolchain/blood" build node.main --release -o "$root/build/mesh.new")
 mv build/mesh.new build/mesh
-# The scheduler for wasmCloud hosts, and the app its test.py uses.
+# The scheduler for wasmCloud hosts, its tests, and the app they use.
 component mesh/scheduler/probe probe mesh/scheduler/probe/wit probe
 (cd mesh/scheduler && "$root/toolchain/blood" build scheduler.main --release -o "$root/build/scheduler.new")
 mv build/scheduler.new build/scheduler
+(cd mesh/scheduler/e2e && "$root/toolchain/blood" build e2e.main --release -o "$root/build/e2e.new")
+mv build/e2e.new build/e2e
 echo "wasmtime run build/hello.wasm; wasmtime run build/pipeline.wasm"

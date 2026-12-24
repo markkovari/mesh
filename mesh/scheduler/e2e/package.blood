@@ -1,0 +1,7 @@
+Package {
+    name: "e2e"
+    src: "."
+    entry: "e2e.main"
+    deps: [Dep { name: "nats", source: .Path { path: "../../../nats" } }]
+    caps: [.Net, .Process, .Fs, .Env, .Clock, .Stdio, .Random]
+}

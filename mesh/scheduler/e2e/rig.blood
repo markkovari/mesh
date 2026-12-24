@@ -1,0 +1,287 @@
+/// The whole setup on this machine: NATS, a registry, Traefik, the scheduler and three wasmCloud hosts.
+namespace e2e
+
+const MS: u64 = 1_000_000
+
+/// Something the tests cannot go on without.
+struct Broken { why: str }
+
+struct Rig {
+    /// Holds the logs and everything else that is written.
+    work: str,
+    /// Added to every port, to run two at once.
+    ports: u64,
+    wash: str,
+    traefik: str,
+    pids: Map<str, u64>,
+}
+
+struct Ran { ok: bool, out: str, err: str }
+
+struct Answer { status: u64, head: str, body: std.bytes.Bytes }
+
+/// A change to `apps`; without a value the key is deleted.
+struct Entry { key: str, value: Option<str> }
+
+fn text(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out_or_broken_pipe("${line}\n") }
+fn pause(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+fn Rig.at(r: Rig, port: u64) -> str { "127.0.0.1:${port + r.ports}" }
+fn Rig.web(r: Rig) -> str { r.at(18080) }
+fn Rig.registry(r: Rig) -> str { r.at(18056) }
+fn Rig.host_url(r: Rig, n: u64) -> str { "http://${r.at(18090 + n)}" }
+fn Rig.routes(r: Rig) -> str { "${r.work}/routes/apps.yaml" }
+fn password(user: str) -> str { "${user}-test" }
+
+/// Runs a shell command to its end.
+fn sh(script: str) -> Ran needs { std.sys.Process } {
+    let command = std.sys.Command { program: "/bin/sh", args: ["-c", script.clone()], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+    try {
+        let ran = std.sys.Process.run_status(command)?
+        Ran { ok: ran.status is .Code { code: 0 }, out: ran.stdout, err: ran.stderr }
+    } catch { std.sys.IoError { .. } => Ran { ok: false, out: "", err: "cannot run /bin/sh" } }
+}
+
+fn must(script: str) -> str needs { std.sys.Process } fails { Broken } {
+    let ran = sh(script)
+    if !ran.ok { fail Broken { why: "${script}: ${ran.err}" } }
+    ran.out
+}
+
+/// Starts a program that keeps running and appends to NAME.log.
+fn Rig.spawn(mut r: Rig, name: str, command: str) needs { std.sys.Process, std.sys.Fs } fails { Broken } {
+    let pid = nats.number(std.text.trim(must("(exec env ${command}) >>${r.work}/${name}.log 2>&1 </dev/null & echo $!")?))
+    if pid == 0 { fail Broken { why: "${name} did not start" } }
+    r.pids.insert(name.clone(), pid)
+    r.note_pids()
+}
+
+/// For the janitor.
+fn Rig.note_pids(r: Rig) needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    for name in r.pids.keys_view() { all.push("${r.pids.lookup(name) ?? 0}") }
+    let _ = try std.sys.write_text("${r.work}/pids", std.text.join(all, " "))
+}
+
+fn Rig.signal(r: Rig, name: str, signal: i32) needs { std.sys.Process } {
+    if r.pids.lookup(name) is .Some(pid) { let _ = try std.sys.Process.kill(pid, signal) }
+}
+
+fn Rig.runs(r: Rig, name: str) -> bool needs { std.sys.Process } {
+    let .Some(pid) = r.pids.lookup(name) else { return false }
+    (try std.sys.Process.kill(pid, 0)) is .Ok(_)
+}
+
+/// Ends a program: 9 at once, 15 with up to 15 seconds to clean up.
+fn Rig.end(mut r: Rig, name: str, signal: i32) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    r.signal(name, signal)
+    let tries: u64 = 0
+    while r.runs(name) {
+        if tries == 1500 { r.signal(name, 9) }
+        tries += 1
+        pause(10)
+    }
+    let _ = r.pids.remove(name)
+    r.note_pids()
+}
+
+fn Rig.host(mut r: Rig, n: u64) needs { std.sys.Process, std.sys.Fs } fails { Broken } {
+    let home = "${r.work}/host${n}"
+    let url = "nats://${r.at(14270)}"
+    must("mkdir -p ${home}")?
+    r.spawn("host${n}", "HOME=${home} ${r.wash} host --non-interactive --host-id host${n} --host-name 127.0.0.1 --host-group group${n} --environment test --user-config ${r.work}/host.yaml --http-addr ${r.at(18090 + n)} --allow-insecure-registries --allow-host-loopback --scheduler-nats-url ${url} --scheduler-nats-user host --scheduler-nats-password-file ${r.work}/host.password --data-nats-url ${url}")?
+}
+
+fn Rig.scheduler(mut r: Rig, more: str) needs { std.sys.Process, std.sys.Fs } fails { Broken } {
+    r.spawn("scheduler", "NATS_ADDR=${r.at(14270)} NATS_USER=scheduler NATS_PASSWORD=${password("scheduler")} ROUTES=${r.routes()} WAKE=${r.at(18081)} METRICS=${r.at(18082)} ${more} build/scheduler")?
+}
+
+fn Rig.up(mut r: Rig) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Broken } {
+    let registry = "e2e-registry-${r.ports}"
+    must("test -x build/scheduler && mkdir ${r.work}/routes && sed s/4222/${14270 + r.ports}/g mesh/scheduler/host.yaml >${r.work}/host.yaml && printf %s ${password("host")} >${r.work}/host.password")?
+    // Whatever way this program ends, nothing it started stays behind.
+    must("(while kill -0 ${std.sys.Process.pid()}; do sleep 1; done; [ ! -f ${r.work}/pids ] || kill -9 $(cat ${r.work}/pids); docker rm -f ${registry}) >/dev/null 2>&1 </dev/null &")?
+    must("docker run -d --rm --name ${registry} -p ${r.registry()}:5000 registry:2")?
+    let logins = ""
+    for user in ["deployer", "scheduler", "host", "operator", "apps"] { logins = "${logins}${std.text.ascii_upper_str(user)}_PASSWORD=${password(user)} " }
+    r.spawn("nats", "${logins} nats-server -c mesh/scheduler/nats.conf -a 127.0.0.1 -p ${14270 + r.ports} -m ${14271 + r.ports} -sd ${r.work}/js")?
+    pause(1500)
+    must("nats -s ${r.at(14270)} kv add bench")?
+    r.spawn("traefik", "${r.traefik} --entrypoints.web.address=${r.web()} --providers.file.directory=${r.work}/routes --providers.providersThrottleDuration=100ms --log.level=ERROR --entrypoints.metrics.address=${r.at(18082)} --metrics.prometheus.entrypoint=metrics")?
+    r.scheduler("")?
+    pause(1500)
+    for n in 1..4 { r.host(n)? }
+    pause(5000)
+}
+
+fn Rig.down(mut r: Rig) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for name in ["host3", "host2", "host1", "scheduler", "traefik", "nats"] { if r.pids.contains(name) { r.end(name, 15) } }
+    sh("docker rm -f e2e-registry-${r.ports}")
+    say("logs in ${r.work}")
+}
+
+fn Rig.push(r: Rig, tag: str, wasm: str) needs { std.sys.Process } fails { Broken } { let _ = must("${r.wash} oci push --insecure ${r.registry()}/kv/${tag} ${wasm}")? }
+
+/// The file for one app. `more` is JSON fields with ' for ".
+fn Rig.app(r: Rig, image: str, more: str) -> str {
+    let links = if more.contains("'interfaces'") { "" } else { ",'interfaces':['http','keyvalue']" }
+    std.text.replace("{'image':'${r.registry()}/kv/${image}'${links}${if more == "" { "" } else { "," }}${more}}", "'", "\"")
+}
+
+fn dial(addr: str) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try { .Some(std.sys.Net.connect(std.sys.SocketAddr.parse(addr)?, .Some(std.os.Timespec { sec: 2, nsec: 0 }))?) } catch { _ => .None }
+}
+
+/// Reads until `end` says so, the other side stops, or time is up.
+fn hear(fd: std.os.Fd, limit_ms: u64, end: str) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock } {
+    let all = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let stop = std.sys.Clock.now() + limit_ms * MS
+    while std.sys.Clock.now() < stop {
+        let got: u64 = try { std.sys.Net.recv(fd, mut all)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                pause(1)
+                continue
+            }
+            std.sys.IoError { .. } => return all
+        }
+        if got == 0 || (end != "" && all.view_of().find(0, all.len(), end) < all.len()) { return all }
+    }
+    // Too late is no answer at all.
+    if end == "" { all.clear() }
+    all
+}
+
+/// Sends a request and leaves the answer for `answer`.
+fn ask(addr: str, method: str, host: str, path: str, body: [u8]) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let .Some(fd) = dial(addr) else { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes("${method} ${path} HTTP/1.0\r\nHost: ${host}\r\nAccept: application/vnd.oci.image.manifest.v1+json, */*\r\nContent-Length: ${body.len}\r\n\r\n")
+    out.push_bytes(body)
+    if (try std.sys.Net.send(fd, out)) is .Ok(_) { return .Some(move fd) }
+    std.sys.Net.close_quiet(move fd)
+    .None
+}
+
+/// Status 0 when there was no whole answer.
+fn answer(move asked: Option<std.os.Fd>, limit_ms: u64) -> Answer needs { std.sys.Net, std.sys.Clock } {
+    let none = Answer { status: 0, head: "", body: std.bytes.Bytes.new() }
+    let .Some(fd) = move asked else { return none }
+    let all = hear(fd, limit_ms, "")
+    std.sys.Net.close_quiet(move fd)
+    let end = all.view_of().find(0, all.len(), "\r\n\r\n")
+    if end >= all.len() || end < 12 { return none }
+    let head = text(all.view_range(0, end))
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(all.view_range(end + 4, all.len()))
+    let length = header(head, "content-length")
+    if length != "" && length != "${body.len()}" && body.len() != 0 { return none }
+    Answer { status: nats.number(all.view_range(9, 12)), head: head, body: body }
+}
+
+fn rest(line: [u8], from: u64) -> str { text(line[from..line.len]) }
+
+fn header(head: str, name: str) -> str {
+    for line in std.text.split(head, "\r\n") {
+        if std.text.ascii_lower_str(line).starts_with("${name}:") { return std.text.trim(rest(line, name.len() + 1)) }
+    }
+    ""
+}
+
+/// A GET, or a PUT when there is a body.
+fn Rig.call(r: Rig, name: str, path: str, body: [u8], limit_ms: u64) -> Answer needs { std.sys.Net, std.sys.Clock } {
+    answer(ask(r.web(), if body.len == 0 { "GET" } else { "PUT" }, "${name}.localhost", path, body), limit_ms)
+}
+fn Rig.code(r: Rig, name: str, path: str) -> u64 needs { std.sys.Net, std.sys.Clock } { r.call(name, path, "", 2000).status }
+fn Rig.text(r: Rig, name: str, path: str) -> str needs { std.sys.Net, std.sys.Clock } { text(r.call(name, path, "", 5000).body.view_of()) }
+
+/// What NATS says to these messages; without a user there is no login.
+fn Rig.tell(r: Rig, user: str, messages: std.bytes.Bytes) -> str needs { std.sys.Net, std.sys.Clock } {
+    let .Some(fd) = dial(r.at(14270)) else { return "" }
+    let out = std.bytes.Bytes.new()
+    if user == "" { nats.connect(mut out, "") } else { nats.login(mut out, user, password(user)) }
+    out.push_bytes(messages.view_of())
+    out.push_bytes("PING\r\n")
+    let sent = try std.sys.Net.send(fd, out)
+    let heard = if sent is .Ok(_) { text(hear(fd, 5000, "PONG").view_of()) } else { "" }
+    std.sys.Net.close_quiet(move fd)
+    heard
+}
+
+/// Many keys at once, over one connection.
+fn Rig.put(r: Rig, entries: Vec<Entry>) needs { std.sys.Net, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    for e in entries {
+        match e.value {
+            .Some(value) => nats.publish(mut out, "$$KV.apps.${e.key}", "", "", value)
+            .None => nats.publish(mut out, "$$KV.apps.${e.key}", "", "KV-Operation: DEL\r\n", "")
+        }
+    }
+    let _ = r.tell("deployer", out)
+}
+fn Rig.set(r: Rig, key: str, value: str) needs { std.sys.Net, std.sys.Clock } { r.put([Entry { key: key.clone(), value: .Some(value.clone()) }]) }
+fn Rig.drop(r: Rig, keys: Vec<str>) needs { std.sys.Net, std.sys.Clock } {
+    let all: Vec<Entry> = []
+    for key in keys { all.push(Entry { key: key.clone(), value: .None }) }
+    r.put(all)
+}
+
+/// App name to the hosts it is routed to. Without the ones that sleep.
+fn Rig.routed(r: Rig) -> Map<str, Vec<str>> needs { std.sys.Fs } {
+    try { routes_in(std.sys.Fs.read(r.routes())?)? } catch { _ => Map.new() }
+}
+
+fn routes_in(file: [u8]) -> Map<str, Vec<str>> fails { std.json.Bad } {
+    let to: Map<str, Vec<str>> = Map.new()
+    let .Some(http) = std.json.Cursor.new(file).opt_field("http")? else { return to }
+    let services = http.field("services")?
+    while services.next_field()? is .Some(s) {
+        let name = s.key_str()?
+        if name.contains(".") { continue }
+        let .Some(balancer) = s.value.opt_field("loadBalancer")? else { continue }
+        let urls: Vec<str> = []
+        let servers = balancer.field("servers")?
+        while servers.next_elem()? is .Some(one) { urls.push(one.field("url")?.as_str()?) }
+        to.insert(name, urls)
+    }
+    to
+}
+
+fn Rig.homes(r: Rig, name: str) -> Vec<str> needs { std.sys.Fs } { r.routed().get_cloned(name) ?? [] }
+
+fn Rig.placements(r: Rig) -> Vec<str> needs { std.sys.Process } {
+    let to: Vec<str> = []
+    // An empty bucket is a sentence, not a key.
+    for line in std.text.split(sh("nats -s ${r.at(14270)} --user operator --password ${password("operator")} kv ls placements").out, "\n") {
+        for word in std.text.split(line, " ") { if word.contains(".") { to.push(word.clone()) } }
+    }
+    to.sort()
+    to
+}
+
+fn Rig.log(r: Rig) -> str needs { std.sys.Fs } { try { text(std.sys.Fs.read("${r.work}/scheduler.log")?) } catch { std.sys.IoError { .. } => "" } }
+
+fn times(all: str, what: str) -> u64 { std.text.split(all, what).len() - 1 }
+
+/// Milliseconds until it holds, or nothing when it does not in time.
+fn until(what: str, limit_ms: u64, holds: || -> bool from { holds }) -> Option<u64> needs { std.sys.Clock, std.sys.Stdio } {
+    let start = std.sys.Clock.now()
+    while !holds() {
+        if std.sys.Clock.now() - start > limit_ms * MS {
+            say("  gave up waiting for ${what} after ${limit_ms / 1000}s")
+            return .None
+        }
+        pause(20)
+    }
+    .Some((std.sys.Clock.now() - start) / MS)
+}
+
+test "routes and headers" {
+    try {
+        let r = routes_in("{\"http\":{\"services\":{\"a\":{\"loadBalancer\":{\"servers\":[{\"url\":\"x\"},{\"url\":\"y\"}]}},\"b\":{\"failover\":{}},\"b.run\":{\"loadBalancer\":{\"servers\":[]}}}}}")?
+        assert r.len() == 1 && (r.get_cloned("a") ?? []).len() == 2
+        assert routes_in("{}")?.len() == 0
+    } catch { std.json.Bad { .. } => assert false }
+    assert header("HTTP/1.0 200 OK\r\nContent-Length: 12\r\nX: y", "content-length") == "12" && header("a", "x") == ""
+}
