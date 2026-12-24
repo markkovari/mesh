@@ -25,4 +25,7 @@ mv build/kv.wasm build/kv_blood.wasm
 # Not wasm32-wasip2: its std would add WASI 0.2 imports.
 cargo build -q --release --target wasm32-unknown-unknown --manifest-path kv/rust/Cargo.toml --target-dir build/target
 wasm-tools component new build/target/wasm32-unknown-unknown/release/kv_rust.wasm -o build/kv_rust.wasm
+[ -d kv/ts/node_modules ] || npm install --prefix kv/ts --silent
+(cd kv/ts && npx jco componentize kv.ts --wit ../wit --world-name kv --backend quickjs -o ../../build/kv_ts.wasm)
+
 echo "wasmtime run build/hello.wasm; wasmtime run build/pipeline.wasm"
