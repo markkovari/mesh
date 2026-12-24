@@ -312,6 +312,50 @@ fn restarts(mut r: Rig) -> u64 needs { std.sys.Net, std.sys.Process, std.sys.Clo
     t.failed
 }
 
+/// Two schedulers, each with its own proxy, and apps that are used just as they fall asleep.
+fn several(mut r: Rig) -> u64 needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Broken } {
+    let t = Tally { failed: 0 }
+    r.push("blood:1", "build/kv_blood.wasm")?
+    r.second()?
+    let names = named("s", 0, 150)
+    let all: Vec<Entry> = []
+    for n in names { all.push(Entry { key: n.clone(), value: .Some(r.app("blood:1", "'copies':{'min':0,'max':1},'idleSeconds':10")) }) }
+    r.put(all)
+    // The second one hears of the hosts only when they next report.
+    must("for i in $(seq 60); do [ $(grep -o 's[0-9]*.localhost' ${r.work}/routes2/apps.yaml 2>/dev/null | sort -u | wc -l) = 150 ] && break; sleep 1; done; sleep 1")?
+    let doors: Vec<str> = [r.web(), r.at(18070)]
+    t.check("requests to both proxies wake apps", round(names, doors, 0) == 0)
+    // They fall asleep 22 to 28 seconds after that.
+    pause(20000)
+    let bad = round(names, doors, 100)
+    say("     ${bad} of ${names.len()} failed")
+    t.check("no request fails while its app falls asleep", bad == 0)
+    t.check("some apps were asleep by then", times(r.log(), "waking ") > names.len() / 2 + 5)
+    t.failed
+}
+
+/// One request to each app, `gap` ms apart, to each proxy in turn. Returns how many failed.
+fn round(names: Vec<str>, doors: Vec<str>, gap: u64) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let asked: Vec<std.os.Fd> = Vec.new()
+    let bad: u64 = 0
+    let i: u64 = 0
+    for n in names {
+        if ask(doors[i % 2], "PUT", "${n}.localhost", "/k", "v") is .Some(fd) { asked.push(move fd) } else { bad += 1 }
+        i += 1
+        if gap != 0 { pause(gap) }
+    }
+    let at: u64 = 0
+    Vec.drain_with<std.os.Fd>(move asked, { move fd: std.os.Fd =>
+        let a = answer(.Some(move fd), 35000)
+        if a.status != 204 {
+            say("     request ${at}: ${a.status}")
+            bad += 1
+        }
+        at += 1
+    })
+    bad
+}
+
 fn random_body() -> Vec<u8> needs { std.sys.Random } fails { Broken } {
     try { std.sys.Random.bytes(300_000)? } catch { _ => fail Broken { why: "no random bytes" } }
 }

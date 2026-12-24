@@ -52,6 +52,9 @@ struct Config {
 /// `known` once it has said what it runs: nothing is started there before that.
 struct Host { url: str, seen: u64, known: bool, labels: Map<str, str> }
 
+/// When another scheduler first said that an app falls asleep, and when one last did.
+struct Closing { first: u64, last: u64 }
+
 /// A change to `apps` that waits for the load to finish.
 struct Held { body: std.bytes.Bytes, removed: bool }
 
@@ -92,9 +95,13 @@ struct State {
     steady: Map<str, u32>,
     shape: Map<str, str>,
     routes: str,
+    /// The same clock as in `Closing`.
+    now: u64,
     /// Seconds since 1970, now and when each app was last used.
     wall: u64,
     used: Map<str, u64>,
+    /// Apps that another scheduler is about to stop because they are idle.
+    closing: Map<str, Closing>,
     /// The proxy's request counts, whether they were ever read, when they were last asked for, and whether that fails.
     counts: Map<str, str>,
     counts_known: bool,
@@ -162,7 +169,7 @@ fn State.replan(mut s: State) needs { std.sys.Stdio } {
 
 fn State.planned(s: State, name: str) -> Vec<str> { s.plan.get_cloned(name) ?? [] }
 
-fn State.runs(s: State, host: str, id: str) -> bool { s.states.lookup("${host}.${id}") ?? false }
+fn State.runs(s: State, host: str, id: str) -> bool { !s.doomed(app_of(id)) && (s.states.lookup("${host}.${id}") ?? false) }
 
 fn State.wanted(s: State, name: str) -> str { if s.apps.get_view(name) is .Some(app) { app.id.clone() } else { "" } }
 
@@ -228,6 +235,8 @@ fn State.owed(s: State) -> Map<str, u64> {
 
 /// Starts an app wherever it is planned and not there yet.
 fn State.launch(mut s: State, mut out: std.bytes.Bytes, name: str, now: u64, mut owed: Map<str, u64>) needs { std.sys.Stdio } {
+    // Or the stop that is coming would hit the new copy.
+    if s.doomed(name) { return }
     let targets = s.planned(name)
     let id = s.wanted(name)
     for host in targets {
@@ -255,6 +264,8 @@ fn State.tick(mut s: State, mut out: std.bytes.Bytes, now: u64) needs { std.sys.
     for host in s.hosts.keys_view() { if s.hosts.get_view(host) is .Some(h) && now - h.seen > HOST_TTL_NS { gone.push(host.clone()) } }
     for host in gone { s.lose(host) }
 
+    s.now = now
+    s.forget_closed()
     s.settle_hosts()
     s.fall_back()
     s.replan()
@@ -290,6 +301,8 @@ fn State.tick(mut s: State, mut out: std.bytes.Bytes, now: u64) needs { std.sys.
         if (s.shape.lookup(name) ?? "") != shape {
             s.shape.insert(name.clone(), shape)
             s.steady.insert(name.clone(), 0)
+            // It is stopped HANDOVER ticks from now, unless a use is heard of by then.
+            if s.asleep(name) { nats.publish(mut out, "scheduler.asleep.${name}", "", "", s.id) }
         }
         s.steady.insert(name.clone(), if running { (s.steady.lookup(name) ?? 0) + 1 } else { 0 })
         s.launch(mut out, name, now, mut owed)
@@ -372,6 +385,8 @@ fn State.publish_routes(mut s: State, names: [str]) needs { std.sys.Fs, std.sys.
         let .Some(app) = s.apps.get_view(name) else { continue }
         if app.host == "" { continue }
         let id = app.id.clone()
+        // Requests must be seen here before they reach an app that may be stopped.
+        let closing = s.closing.contains(name)
         let settled = (s.steady.lookup(name) ?? 0) > 0
         let urls: Vec<str> = []
         for host in s.hosts.keys_view() {
@@ -384,7 +399,7 @@ fn State.publish_routes(mut s: State, names: [str]) needs { std.sys.Fs, std.sys.
                     if app_of(old) == name && s.runs(host, old) { any = true }
                 }
             }
-            if if settled { s.planned(name).contains(host) && s.runs(host, id) } else { any } { urls.push("{\"url\":${std.json.encode(h.url)}}") }
+            if if settled { s.planned(name).contains(host) && s.runs(host, id) } else { any } && !closing { urls.push("{\"url\":${std.json.encode(h.url)}}") }
         }
         if urls.len() == 0 {
             // Asleep, or waking up: requests go to where they are held, and from there to the host that starts it.
@@ -535,7 +550,15 @@ fn State.heard(mut s: State, mut out: std.bytes.Bytes, buf: [u8], f: nats.Frame,
     if nats.starts(subject, 0, "$$KV.used.") {
         let name = text(after(subject, "$$KV.used."))
         // Another scheduler may have noted a later use.
-        if !removed && nats.number(body) > (s.used.lookup(name) ?? 0) { s.used.insert(name, nats.number(body)) }
+        if !removed && nats.number(body) > (s.used.lookup(name) ?? 0) {
+            s.used.insert(name.clone(), nats.number(body))
+            s.reopen(name, now)
+        }
+    }
+    if nats.starts(subject, 0, "scheduler.asleep.") && text(body) != s.id {
+        let name = text(after(subject, "scheduler.asleep."))
+        let first = if s.closing.get_view(name) is .Some(c) { c.first } else { now }
+        s.closing.insert(name, Closing { first: first, last: now })
     }
     // A status line instead of a body means that nobody listens there.
     if nats.status(headers) != 0 && original.len == 0 { return }
@@ -575,6 +598,7 @@ fn State.hello(mut s: State) -> std.bytes.Bytes {
     nats.subscribe(mut out, "runtime.operator.heartbeat.>", "", 3)
     nats.subscribe(mut out, "_INBOX.${s.id}.>", "", 4)
     nats.subscribe(mut out, "$$KV.used.>", "", 5)
+    nats.subscribe(mut out, "scheduler.asleep.>", "", 6)
     for name in ["apps", "placements", "used"] {
         nats.publish(mut out, "$$JS.API.STREAM.CREATE.KV_${name}", "_INBOX.${s.id}.created.${name}", "", bucket(name))
         s.loading.insert(name.clone(), true)
@@ -743,7 +767,7 @@ fn serve() needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.
     let done = shut
     while !done {
         // Everything is learned again after a gap: changes may have been missed.
-        let s = State { id: id.clone(), loading: Map.new(), loaded: 0, held: Map.new(), config: config.clone(), apps: Map.new(), refused: Map.new(), copies: Map.new(), plan: Map.new(), short: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), stopping: Map.new(), round: 0, stopped: Map.new(), steady: Map.new(), shape: Map.new(), routes: routes.clone(), wall: 0, used: Map.new(), counts: Map.new(), counts_known: false, asked: 0, blinded: false }
+        let s = State { id: id.clone(), loading: Map.new(), loaded: 0, held: Map.new(), config: config.clone(), apps: Map.new(), refused: Map.new(), now: 0, closing: Map.new(), copies: Map.new(), plan: Map.new(), short: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), stopping: Map.new(), round: 0, stopped: Map.new(), steady: Map.new(), shape: Map.new(), routes: routes.clone(), wall: 0, used: Map.new(), counts: Map.new(), counts_known: false, asked: 0, blinded: false }
         try {
             let fd = std.sys.Net.connect(to, .None)?
             say("scheduler ${id} joined ${config.addr}")
@@ -772,7 +796,7 @@ fn named(id: str) -> Map<str, str> {
 
 fn sample(copies: u64) -> State {
     let config = Config { addr: "", token: "", domain: "test", routes: "", user: "", password: "", trusted: [], wake: "", metrics: "" }
-    let s = State { id: "me", loading: Map.new(), loaded: 0, held: Map.new(), config: config, apps: Map.new(), refused: Map.new(), copies: Map.new(), plan: Map.new(), short: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), stopping: Map.new(), round: 0, stopped: Map.new(), steady: Map.new(), shape: Map.new(), routes: "", wall: 0, used: Map.new(), counts: Map.new(), counts_known: false, asked: 0, blinded: false }
+    let s = State { id: "me", loading: Map.new(), loaded: 0, held: Map.new(), config: config, apps: Map.new(), refused: Map.new(), now: 0, closing: Map.new(), copies: Map.new(), plan: Map.new(), short: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), stopping: Map.new(), round: 0, stopped: Map.new(), steady: Map.new(), shape: Map.new(), routes: "", wall: 0, used: Map.new(), counts: Map.new(), counts_known: false, asked: 0, blinded: false }
     s.add("app", "1", copies)
     for id in ["h1", "h2", "h3"] { s.hosts.insert(id.clone(), Host { url: "http://${id}:80", seen: 0, known: true, labels: named(id) }) }
     s
