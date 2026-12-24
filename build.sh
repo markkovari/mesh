@@ -14,4 +14,10 @@ component() { # package-dir entry wit-dir world
   rm "build/$2.embed.wasm"
 }
 component demo hello demo/wit app
+component pipeline/upper upper pipeline/wit upper-world
+component pipeline/app app pipeline/wit app-world
+cargo build -q --release --target wasm32-wasip2 --manifest-path pipeline/source/Cargo.toml --target-dir build/target
+wac compose pipeline/pipeline.wac -o build/pipeline.wasm \
+  -d demo:source=build/target/wasm32-wasip2/release/source.wasm -d demo:upper=build/upper.wasm -d demo:app=build/app.wasm
+
 echo "wasmtime run build/hello.wasm; wasmtime run build/pipeline.wasm"

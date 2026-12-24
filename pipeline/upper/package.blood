@@ -1,0 +1,8 @@
+Package {
+    name: "upper"
+    src: "."
+    entry: "upper"
+    deps: []
+    caps: []
+    ffi: Ffi { symbols: ["$$root#*", "[export]demo:pipe/upper#*", "[async-lift]demo:pipe/upper#transform", "[callback][async-lift]demo:pipe/upper#transform"] }
+}

@@ -1,0 +1,22 @@
+package demo:pipe;
+
+interface source { open: async func() -> stream<u8>; }
+interface upper { transform: async func(input: stream<u8>) -> stream<u8>; }
+
+world source-world { export source; }
+world upper-world { export upper; }
+world app-world {
+  import source;
+  import upper;
+  import wasi:cli/stdout@0.3.0;
+  export wasi:cli/run@0.3.0;
+}
+
+package wasi:cli@0.3.0 {
+  interface types { enum error-code { io, illegal-byte-sequence, pipe } }
+  interface stdout {
+    use types.{error-code};
+    write-via-stream: func(data: stream<u8>) -> future<result<_, error-code>>;
+  }
+  interface run { run: async func() -> result; }
+}

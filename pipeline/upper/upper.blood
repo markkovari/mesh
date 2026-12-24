@@ -1,0 +1,72 @@
+/// `demo:pipe/upper`: uppercases a `stream<u8>` while it is still being produced.
+namespace upper
+
+@repr(C)
+struct Event { waitable: u32, code: u32 }
+
+extern service Task {
+    fn set_new() -> u32 = "$$root#[waitable-set-new]";
+    fn set_wait(set: u32, mut event: Event) -> u32 = "$$root#[waitable-set-wait]";
+    fn set_drop(set: u32) = "$$root#[waitable-set-drop]";
+    fn join(waitable: u32, set: u32) = "$$root#[waitable-join]";
+}
+
+extern service Pipe {
+    fn stream_new() -> u64 = "[export]demo:pipe/upper#[stream-new-0]transform";
+    fn read(readable: u32, mut into: [u8]) -> u32 = "[export]demo:pipe/upper#[async-lower][stream-read-0]transform";
+    fn write(writable: u32, from: [u8]) -> u32 = "[export]demo:pipe/upper#[async-lower][stream-write-0]transform";
+    fn drop_readable(readable: u32) = "[export]demo:pipe/upper#[stream-drop-readable-0]transform";
+    fn drop_writable(writable: u32) = "[export]demo:pipe/upper#[stream-drop-writable-0]transform";
+    fn give(output: u32) = "[export]demo:pipe/upper#[task-return]transform";
+}
+
+const BLOCKED: u32 = 0xffff_ffff
+const EXIT: u32 = 0
+
+/// A copy's final `count << 4 | status`; waits when the peer was not ready. Status 0 is still open.
+fn settle(code: u32, waitable: u32) -> u32 needs { Task } {
+    if code != BLOCKED { return code }
+    let set = Task.set_new()
+    Task.join(waitable, set)
+    let event = Event { waitable: 0, code: 0 }
+    Task.set_wait(set, mut event)
+    Task.join(waitable, 0)
+    Task.set_drop(set)
+    event.code
+}
+
+fn upcase(b: u8) -> u8 { if b >= 'a' && b <= 'z' { b - 32 } else { b } }
+
+/// Writes all of `bytes`; false once the reader is gone.
+fn write_all(writable: u32, bytes: [u8]) -> bool needs { Task, Pipe } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let done = settle(Pipe.write(writable, bytes[at..bytes.len]), writable)
+        at += (done >> 4).to_u64()
+        if done & 15 != 0 { return at == bytes.len }
+    }
+    true
+}
+
+@export("[async-lift]demo:pipe/upper#transform")
+pub fn transform(input: u32) -> u32 needs { Task, Pipe } {
+    let ends = Pipe.stream_new()
+    let writable = (ends >> 32).to_u32()
+    Pipe.give((ends & 0xffff_ffff).to_u32())
+    let buf: [u8; 1024] = [0; 1024]
+    loop {
+        let got = settle(Pipe.read(input, mut buf), input)
+        let n = (got >> 4).to_u64()
+        for i in 0..n { buf[i] = upcase(buf[i]) }
+        if !write_all(writable, buf[0..n]) || got & 15 != 0 { break }
+    }
+    Pipe.drop_readable(input)
+    Pipe.drop_writable(writable)
+    EXIT
+}
+
+/// Required beside a callback-ABI export; `transform` waits in place and always returns EXIT.
+@export("[callback][async-lift]demo:pipe/upper#transform")
+pub fn transform_callback(event: u32, waitable: u32, code: u32) -> u32 { EXIT }
+
+test "upcase leaves non-letters alone" { assert upcase('q') == 'Q' && upcase('7') == '7' && upcase('{') == '{' }

@@ -1,0 +1,37 @@
+/// `wasi:cli/run`: connects `source` to `upper` to stdout. Bytes never pass through this component.
+namespace app
+
+@repr(C)
+struct Event { waitable: u32, code: u32 }
+
+extern service Task {
+    fn set_new() -> u32 = "$$root#[waitable-set-new]";
+    fn set_wait(set: u32, mut event: Event) -> u32 = "$$root#[waitable-set-wait]";
+    fn set_drop(set: u32) = "$$root#[waitable-set-drop]";
+    fn join(waitable: u32, set: u32) = "$$root#[waitable-join]";
+}
+
+extern service Parts {
+    fn open() -> u32 = "demo:pipe/source#open";
+    fn transform(input: u32) -> u32 = "demo:pipe/upper#transform";
+    fn write_via_stream(data: u32) -> u32 = "wasi:cli/stdout@0.3.0#write-via-stream";
+    fn result_read(result: u32, @ptr mut into: [u8]) -> u32 = "wasi:cli/stdout@0.3.0#[async-lower][future-read-1]write-via-stream";
+    fn result_drop(result: u32) = "wasi:cli/stdout@0.3.0#[future-drop-readable-1]write-via-stream";
+}
+
+/// 0 when stdout took every byte, 1 on a write error: the `result` of `wasi:cli/run`.
+@export("wasi:cli/run@0.3.0#run")
+pub fn run() -> i32 needs { Task, Parts } {
+    let done = Parts.write_via_stream(Parts.transform(Parts.open()))
+    let result: [u8; 2] = [0; 2]
+    if Parts.result_read(done, mut result) == 0xffff_ffff {
+        let set = Task.set_new()
+        Task.join(done, set)
+        let event = Event { waitable: 0, code: 0 }
+        Task.set_wait(set, mut event)
+        Task.join(done, 0)
+        Task.set_drop(set)
+    }
+    Parts.result_drop(done)
+    if result[0] == 0 { 0 } else { 1 }
+}

@@ -1,0 +1,7 @@
+package demo:pipeline;
+
+let source = new demo:source { ... };
+let upper = new demo:upper { ... };
+let app = new demo:app { source: source.source, upper: upper.upper, ... };
+
+export app.run;

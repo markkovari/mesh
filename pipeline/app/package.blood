@@ -1,0 +1,8 @@
+Package {
+    name: "app"
+    src: "."
+    entry: "app"
+    deps: []
+    caps: []
+    ffi: Ffi { symbols: ["$$root#*", "wasi:cli/*", "demo:pipe/*"] }
+}

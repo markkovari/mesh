@@ -1,1 +1,1 @@
-Workspace { members: ["demo"] }
+Workspace { members: ["demo", "pipeline/upper", "pipeline/app"] }
