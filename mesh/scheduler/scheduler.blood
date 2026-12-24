@@ -28,7 +28,7 @@ const BATCH: u64 = 128
 
 struct Config { addr: str, token: str, domain: str, routes: str }
 /// `known` once it has said what it runs: nothing is started there before that.
-struct Host { url: str, seen: u64, known: bool }
+struct Host { url: str, seen: u64, known: bool, labels: Map<str, str> }
 
 struct State {
     id: str,
@@ -37,6 +37,10 @@ struct State {
     /// Apps whose file was refused.
     refused: Map<str, bool>,
     copies: Map<str, u64>,
+    /// Where each app should run, worked out once per tick.
+    plan: Map<str, Vec<str>>,
+    /// Apps that have fewer hosts to run on than their minimum, and how many they have.
+    short: Map<str, u64>,
     hosts: Map<str, Host>,
     /// `HOST.WORKLOAD` for everything ever started and not yet confirmed gone, kept in NATS so that a scheduler started
     /// later still knows what to stop. The value is the app's file, to fall back on when a newer one is refused.
@@ -70,9 +74,43 @@ fn State.targets(s: State, name: str) -> Vec<str> {
     let .Some(app) = s.apps.get_view(name) else { return to }
     let wish = s.copies.lookup(name) ?? 1
     let copies = if wish < app.min { app.min } else { if wish > app.max { app.max } else { wish } }
-    for host in s.hosts.keys_view() { if place.chosen(host, s.hosts.keys_view(), name, copies) { to.push(host.clone()) } }
-    to
+    let nodes: Vec<str> = []
+    let scores: Vec<u64> = []
+    for host in s.hosts.keys_view() {
+        let .Some(h) = s.hosts.get_view(host) else { continue }
+        if !h.fits(app.selector) { continue }
+        let score: u64 = 0
+        for wish in app.prefer { score = score * 2 + (if h.fits(wish) { 1 } else { 0 }) }
+        nodes.push(host.clone())
+        scores.push(score)
+    }
+    place.best(nodes, scores, name, copies)
 }
+
+fn Host.fits(h: Host, all: [Match]) -> bool {
+    for m in all { if (h.labels.lookup(m.key) ?? "") != m.value { return false } }
+    true
+}
+
+/// Plans every app, and says so when one cannot have its minimum.
+fn State.replan(mut s: State) needs { std.sys.Stdio } {
+    s.plan = Map.new()
+    let names: Vec<str> = []
+    for name in s.apps.keys_view() { names.push(name.clone()) }
+    for name in names {
+        let targets = s.targets(name)
+        let min = if s.apps.get_view(name) is .Some(app) { app.min } else { 0 }
+        if targets.len() >= min { let _ = s.short.remove(name) } else {
+            if (s.short.lookup(name) ?? min) != targets.len() {
+                say("${name}: wants ${min} copies, only ${targets.len()} hosts will do")
+                s.short.insert(name.clone(), targets.len())
+            }
+        }
+        s.plan.insert(name.clone(), move targets)
+    }
+}
+
+fn State.planned(s: State, name: str) -> Vec<str> { s.plan.get_cloned(name) ?? [] }
 
 fn State.runs(s: State, host: str, id: str) -> bool { s.states.lookup("${host}.${id}") ?? false }
 
@@ -137,6 +175,7 @@ fn State.tick(mut s: State, mut out: std.bytes.Bytes, now: u64) needs { std.sys.
 
     s.settle_hosts()
     s.fall_back()
+    s.replan()
     // Forget starts whose answer got lost.
     let lost: Vec<str> = []
     for key in s.pending.keys_view() { if now - (s.pending.lookup(key) ?? 0) >= RETRY_NS { lost.push(key.clone()) } }
@@ -153,11 +192,13 @@ fn State.tick(mut s: State, mut out: std.bytes.Bytes, now: u64) needs { std.sys.
 
     for name in names {
         // Refused with nothing to fall back on: leave alone whatever runs.
-        if s.refused.contains(name) && !s.apps.contains(name) {
+        // The same when no host will do, which may be a mistake in its file.
+        let nowhere = s.apps.contains(name) && s.short.lookup(name) is .Some(0)
+        if nowhere || (s.refused.contains(name) && !s.apps.contains(name)) {
             s.steady.insert(name.clone(), 0)
             continue
         }
-        let targets = s.targets(name)
+        let targets = s.planned(name)
         let id = s.wanted(name)
         let running = true
         for host in targets { if !s.runs(host, id) { running = false } }
@@ -186,7 +227,7 @@ fn State.tick(mut s: State, mut out: std.bytes.Bytes, now: u64) needs { std.sys.
         let host = host_of(key)
         let id = id_of(key)
         let name = app_of(id)
-        let wanted = id == s.wanted(name) && s.targets(name).contains(host)
+        let wanted = id == s.wanted(name) && s.planned(name).contains(host)
         if s.hosts.contains(host) && !wanted && (s.steady.lookup(name) ?? 0) > HANDOVER { stale.push(key.clone()) }
     }
     for key in stale {
@@ -252,7 +293,7 @@ fn State.publish_routes(mut s: State, names: [str]) needs { std.sys.Fs, std.sys.
                     if app_of(old) == name && s.runs(host, old) { any = true }
                 }
             }
-            if if settled { s.targets(name).contains(host) && s.runs(host, id) } else { any } { urls.push("{\"url\":${std.json.encode(h.url)}}") }
+            if if settled { s.planned(name).contains(host) && s.runs(host, id) } else { any } { urls.push("{\"url\":${std.json.encode(h.url)}}") }
         }
         if urls.len() == 0 { continue }
         routers.push("\"${name}\":{\"rule\":\"Host(`${app.host}`)\",\"service\":\"${name}\",\"middlewares\":[\"again\"]}")
@@ -278,12 +319,16 @@ fn State.joined(mut s: State, body: [u8], now: u64) needs { std.sys.Stdio } fail
     if !place.valid(id) || port == 0 { return }
     let known = s.hosts.get_view(id) is .Some(h) && h.known
     if !s.hosts.contains(id) { say("host ${id} joined") }
-    s.hosts.insert(id, Host { url: "http://${c.field("hostname")?.as_str()?}:${port}", seen: now, known: known })
+    let labels: Map<str, str> = Map.new()
+    labels.insert("host", id.clone())
+    for key in ["hostname", "environment", "osArch", "osName"] { labels.insert(key.clone(), (c.opt_str(key)?) ?? "") }
+    if c.opt_field("labels")? is .Some(more) { labels.insert("hostgroup", (more.opt_str("hostgroup")?) ?? "") }
+    s.hosts.insert(id, Host { url: "http://${c.field("hostname")?.as_str()?}:${port}", seen: now, known: known, labels: labels })
 }
 
 fn State.status(mut s: State, host: str, body: [u8], now: u64) fails { std.json.Bad } {
     let Option.Some(h) = s.hosts.get_cloned(host) else { return }
-    s.hosts.insert(host.clone(), Host { url: h.url, seen: now, known: true })
+    s.hosts.insert(host.clone(), Host { url: h.url, seen: now, known: true, labels: h.labels })
     let list = std.json.Cursor.new(body).field("workloads")?
     while list.next_elem()? is .Some(w) {
         let key = "${host}.${w.field("workloadId")?.as_str()?}"
@@ -458,7 +503,7 @@ fn serve() needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.
     let done = false
     while !done {
         // Everything is learned again after a gap: changes may have been missed.
-        let s = State { id: id.clone(), config: config.clone(), apps: Map.new(), refused: Map.new(), copies: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), steady: Map.new(), routes: routes.clone() }
+        let s = State { id: id.clone(), config: config.clone(), apps: Map.new(), refused: Map.new(), copies: Map.new(), plan: Map.new(), short: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), steady: Map.new(), routes: routes.clone() }
         try {
             let fd = std.sys.Net.connect(to, .None)?
             say("scheduler ${id} joined ${config.addr}")
@@ -475,11 +520,17 @@ fn serve() needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.
     std.sys.Signals.close(move signals)?
 }
 
+fn named(id: str) -> Map<str, str> {
+    let to: Map<str, str> = Map.new()
+    to.insert("host", id.clone())
+    to
+}
+
 fn sample(copies: u64) -> State {
     let config = Config { addr: "", token: "", domain: "test", routes: "" }
-    let s = State { id: "me", config: config, apps: Map.new(), refused: Map.new(), copies: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), steady: Map.new(), routes: "" }
+    let s = State { id: "me", config: config, apps: Map.new(), refused: Map.new(), copies: Map.new(), plan: Map.new(), short: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), steady: Map.new(), routes: "" }
     s.add("app", "1", copies)
-    for id in ["h1", "h2", "h3"] { s.hosts.insert(id.clone(), Host { url: "http://${id}:80", seen: 0, known: true }) }
+    for id in ["h1", "h2", "h3"] { s.hosts.insert(id.clone(), Host { url: "http://${id}:80", seen: 0, known: true, labels: named(id) }) }
     s
 }
 
@@ -529,7 +580,7 @@ test "zero copies stops an app, and an unheard host gets nothing" {
         assert count(out, ".workload.stop ") == 1 && count(out, ".workload.start ") == 0
 
         let t = sample(3)
-        t.hosts.insert("h2", Host { url: "", seen: 0, known: false })
+        t.hosts.insert("h2", Host { url: "", seen: 0, known: false, labels: Map.new() })
         let more = std.bytes.Bytes.new()
         t.tick(mut more, 0)
         assert count(more, ".workload.start ") == 2
@@ -584,6 +635,28 @@ test "changed limits reach the file to fall back on" {
         // A refused file keeps those limits.
         s.stored("app", "{}", false)
         assert s.apps.get_view("app") is .Some(app) && app.max == 2
+    }
+}
+
+test "placement rules: selected hosts only, preferred ones first, and no host at all stops nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let s = sample(2)
+        s.stored("app", "{\"image\":\"1\",\"copies\":2,\"prefer\":[{\"host\":\"h3\"},{\"host\":\"h2\"}]}", false)
+        let both = s.targets("app")
+        assert both.len() == 2 && both.contains("h3") && both.contains("h2")
+        s.stored("app", "{\"image\":\"1\",\"copies\":2,\"hostSelector\":{\"host\":\"h1\"}}", false)
+        let one = s.targets("app")
+        assert one.len() == 1 && one.contains("h1")
+        let key = "h1.${s.wanted("app")}"
+        s.placed.insert(key.clone(), "")
+        s.states.insert(key, true)
+        s.stored("app", "{\"image\":\"1\",\"copies\":2,\"hostSelector\":{\"host\":\"h9\"}}", false)
+        let out = std.bytes.Bytes.new()
+        for i in 0..8 { s.tick(mut out, i) }
+        assert count(out, ".workload.stop ") == 0 && count(out, ".workload.start ") == 0
+        s.stored("app", "", true)
+        for i in 0..8 { s.tick(mut out, i) }
+        assert count(out, ".workload.stop ") > 0
     }
 }
 

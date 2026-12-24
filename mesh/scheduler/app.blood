@@ -6,11 +6,18 @@
 ///     "host": "blood.example.com",                   default NAME.DOMAIN
 ///     "interfaces": ["http", "keyvalue"],            default ["http"]
 ///     "environment": { "GREETING": "hello" },        not for secrets: it is stored as it is
-///     "allowedHosts": ["https://api.example.com"]    default none: the app can reach nothing
+///     "allowedHosts": ["https://api.example.com"],   default none: the app can reach nothing
+///     "hostSelector": { "hostgroup": "edge" },       runs only on hosts that match all of it
+///     "prefer": [{ "environment": "eu" }, ..]        hosts to use first; an earlier entry outweighs all later ones
 ///   }
+///
+/// Hosts are matched on: host (its --host-id), hostname (--host-name), hostgroup (--host-group),
+/// environment (--environment), osArch and osName.
 ///
 /// Anything unknown is refused, so that a typo cannot drop a restriction unnoticed.
 namespace scheduler
+
+pub struct Match { pub key: str, pub value: str }
 
 pub struct App {
     pub image: str,
@@ -18,9 +25,11 @@ pub struct App {
     pub max: u64,
     /// Empty when the app takes no HTTP.
     pub host: str,
+    pub selector: Vec<Match>,
+    pub prefer: Vec<Vec<Match>>,
     /// The workload as a host takes it.
     pub body: str,
-    /// `NAME-` and 12 hex digits of `body`: a change of only the copies restarts nothing.
+    /// `NAME-` and 12 hex digits of `body`: a change of only the copies or the placement restarts nothing that may stay.
     pub id: str,
     /// The file itself.
     pub source: str,
@@ -42,6 +51,19 @@ fn strings(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
     to
 }
 
+fn matches(c: std.json.Cursor) -> Vec<Match> fails { Wrong, std.json.Bad } {
+    let known: Vec<str> = ["host", "hostname", "hostgroup", "environment", "osArch", "osName"]
+    let to: Vec<Match> = []
+    let fields = c
+    while fields.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if !known.contains(key) { fail Wrong { why: "hosts have no ${key}" } }
+        to.push(Match { key: key, value: f.value.as_str()? })
+    }
+    if to.len() == 0 { fail Wrong { why: "an empty host match" } }
+    to
+}
+
 pub fn App.parse(name: str, domain: str, file: [u8]) -> App fails { Wrong, std.json.Bad } {
     let image = ""
     let min: u64 = 1
@@ -50,6 +72,8 @@ pub fn App.parse(name: str, domain: str, file: [u8]) -> App fails { Wrong, std.j
     let interfaces: Vec<str> = ["http"]
     let environment: Vec<str> = []
     let allowed: Vec<str> = []
+    let selector: Vec<Match> = []
+    let prefer: Vec<Vec<Match>> = []
     // The cursor reads only what it is asked for; this refuses a file that is broken anywhere, or goes on after its end.
     let _ = std.json.decode_bytes<std.json.Value>(file)?
     let c = std.json.Cursor.new(file)
@@ -81,6 +105,12 @@ pub fn App.parse(name: str, domain: str, file: [u8]) -> App fails { Wrong, std.j
                 while vars.next_field()? is .Some(e) { environment.push("${std.json.encode(e.key_str()?)}:${std.json.encode(e.value.as_str()?)}") }
             }
             "allowedHosts" => { allowed = strings(v)? }
+            "hostSelector" => { selector = matches(v)? }
+            "prefer" => {
+                let list = v
+                while list.next_elem()? is .Some(x) { prefer.push(matches(x)?) }
+                if prefer.len() > 16 { fail Wrong { why: "at most 16 entries in prefer" } }
+            }
             other => { fail Wrong { why: "unknown field ${other}" } }
         }
     }
@@ -102,7 +132,7 @@ pub fn App.parse(name: str, domain: str, file: [u8]) -> App fails { Wrong, std.j
     let resources = "{\"environment\":{${std.text.join(environment, ",")}},\"allowedHosts\":${std.json.encode(allowed)}}"
     let body = "{\"namespace\":\"default\",\"name\":\"${name}\",\"witWorld\":{\"components\":[{\"name\":\"${name}\",\"image\":${std.json.encode(image)},\"localResources\":${resources}}],\"hostInterfaces\":[${std.text.join(links, ",")}]}}"
     let id = "${name}-${place.hex(std.crypto.sha256(body), 6)}"
-    App { image: image, min: min, max: max, host: if http { host } else { "" }, body: body, id: id, source: text(file) }
+    App { image: image, min: min, max: max, host: if http { host } else { "" }, selector: selector, prefer: prefer, body: body, id: id, source: text(file) }
 }
 
 /// Why a file is refused, or nothing.
@@ -132,11 +162,14 @@ test "a full file, and the smallest one" {
     assert small.body.contains("\"allowedHosts\":[]") && !small.body.contains("keyvalue")
     let .Some(more) = App.read("a", "test", "{\"image\":\"i\",\"copies\":3}") else { assert false; return }
     assert more.id == small.id && full.id != small.id
+    let .Some(placed) = App.read("a", "test", "{\"image\":\"i\",\"hostSelector\":{\"hostgroup\":\"g\"},\"prefer\":[{\"osArch\":\"x\"}]}") else { assert false; return }
+    assert placed.id == small.id && placed.selector.len() == 1 && placed.prefer.len() == 1
 }
 
 test "what is not understood is refused" {
     for file in ["", "i:1", "[]", "{}", "{\"image\":1}", "{\"image\":\"i\",\"allowedHost\":[]}", "{\"image\":\"i\",\"copies\":{\"min\":2,\"max\":1}}", "{\"image\":\"i\",\"copies\":{\"max\":1}}",
-        "{\"image\":\"i\",\"copies\":-1}", "{\"image\":\"i\",\"host\":\"a`) || Host(`b\"}", "{\"image\":\"i\",\"interfaces\":[\"filesystem\"]}", "{\"image\":\"i\",\"environment\":{\"K\":1}}", "{\"image\":\"i\"} x"] {
+        "{\"image\":\"i\",\"copies\":-1}", "{\"image\":\"i\",\"host\":\"a`) || Host(`b\"}", "{\"image\":\"i\",\"interfaces\":[\"filesystem\"]}", "{\"image\":\"i\",\"environment\":{\"K\":1}}", "{\"image\":\"i\"} x",
+        "{\"image\":\"i\",\"hostSelector\":{\"hostgroups\":\"g\"}}", "{\"image\":\"i\",\"prefer\":[{}]}"] {
         assert App.problem("a", "test", file) != ""
     }
 }

@@ -19,6 +19,19 @@ pub fn chosen(me: str, nodes: [str], name: str, copies: u64) -> bool {
     ahead < copies
 }
 
+/// The `copies` nodes that score highest; equal scores go by rank, as in `chosen`.
+pub fn best(nodes: [str], scores: [u64], name: str, copies: u64) -> Vec<str> {
+    let ranks: Vec<[u8; 32]> = []
+    for id in nodes { ranks.push(rank(name, id)) }
+    let to: Vec<str> = []
+    for i in 0..nodes.len {
+        let ahead: u64 = 0
+        for j in 0..nodes.len { if scores[j] > scores[i] || (scores[j] == scores[i] && std.bytes.cmp(ranks[j], ranks[i]) is .Greater) { ahead += 1 } }
+        if ahead < copies { to.push(nodes[i].clone()) }
+    }
+    to
+}
+
 pub fn hex(bytes: [u8], n: u64) -> str {
     let s = ""
     std.enc.push_hex_in(mut s, bytes, n, .Lower)
@@ -37,6 +50,16 @@ test "placement is exact and moves only what it must" {
             if before && id != "n0" { assert chosen(id, nodes[1..5], app, 2) }
         }
         assert count == 2
+    }
+}
+
+test "scores come first, then the usual ranking" {
+    let nodes = ["n0", "n1", "n2", "n3"]
+    for i in 0..50 {
+        let two = best(nodes, [0, 0, 5, 0], "app${i}", 2)
+        assert two.len() == 2 && two.contains("n2")
+        let even = best(nodes, [0, 0, 0, 0], "app${i}", 2)
+        for id in nodes { assert even.contains(id) == chosen(id, nodes, "app${i}", 2) }
     }
 }
 

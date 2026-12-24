@@ -24,7 +24,7 @@ def host(n):
     home = work / f"host{n}"
     home.mkdir(exist_ok=True)
     url = f"nats://127.0.0.1:{NATS}"
-    spawn(f"host{n}", WASH, "host", "--non-interactive", "--host-id", f"host{n}", "--host-name", "127.0.0.1", "--user-config", work / "host.yaml",
+    spawn(f"host{n}", WASH, "host", "--non-interactive", "--host-id", f"host{n}", "--host-name", "127.0.0.1", "--host-group", f"group{n}", "--environment", "test", "--user-config", work / "host.yaml",
           "--http-addr", f"127.0.0.1:1809{n}", "--allow-insecure-registries", "--allow-host-loopback", "--scheduler-nats-url", url, "--data-nats-url", url, HOME=str(home))
 
 

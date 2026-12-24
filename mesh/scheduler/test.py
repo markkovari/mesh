@@ -85,8 +85,29 @@ try:
     put([("other", app("blood:1", interfaces=http, host="shop.localhost"))])
     soon("a host refuses an app that uses an interface it does not list", lambda: "matching implementation was not found" in (bench.work / "scheduler.log").read_text())
     steadily("and the version before it keeps serving", lambda: code("shop") == 400, 5)
-    put([("other", None), ("aaa", None), ("probe", None)])
-    soon("removed apps are gone", lambda: not bench.placements() and not routed())
+
+    where = lambda name: [h[-1] for h in sorted(routed().get(name, []))]
+    place = lambda **more: put([("placed", app("blood:1", copies=2, interfaces=["http", "keyvalue"], **more))])
+    everywhere = {"environment": "test"}
+    place(hostSelector=everywhere, prefer=[{"hostgroup": "group3"}, {"hostgroup": "group1"}])
+    soon("copies go to the preferred hosts", lambda: where("placed") == ["1", "3"])
+    before = [i for i in ids("placed") if i.startswith("host3")]
+    place(hostSelector=everywhere, prefer=[{"hostgroup": "group3"}, {"host": "host2"}])
+    soon("and move when the preference does", lambda: where("placed") == ["2", "3"] and len(ids("placed")) == 2)
+    check("without restarting what may stay", before and before[0] in ids("placed"))
+    running["host3"].kill()
+    running["host3"].wait()
+    soon("a preference gives way when its host dies", lambda: where("placed") == ["1", "2"], 20)
+    bench.host(3)
+    soon("and holds again when it is back", lambda: where("placed") == ["2", "3"], 30)
+    place(hostSelector={"hostgroup": "group2"})
+    soon("a selector is a hard rule, even below the minimum", lambda: where("placed") == ["2"] and len(ids("placed")) == 1)
+    place(hostSelector={"hostgroup": "nowhere"})
+    steadily("a selector that fits no host stops nothing", lambda: code("placed") == 400 and where("placed") == ["2"])
+    check("which is logged", "only 0 hosts will do" in (bench.work / "scheduler.log").read_text())
+
+    put([("other", None), ("aaa", None), ("probe", None), ("placed", None)])
+    soon("removed apps are gone", lambda: not bench.placements() and not routed(), 20)
 finally:
     print((bench.work / "scheduler.log").read_text().count("refused"), "refusals logged")
     bench.down()
