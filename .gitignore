@@ -1,0 +1,7 @@
+/blood/
+/toolchain/
+/build/
+target/
+.blood/
+node_modules/
+/kv/deploy/kubeconfig

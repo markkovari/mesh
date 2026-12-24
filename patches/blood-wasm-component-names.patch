@@ -1,0 +1,372 @@
+diff --git a/compiler/check/foreign.blood b/compiler/check/foreign.blood
+index cdc682b1..470f76cd 100644
+--- a/compiler/check/foreign.blood
++++ b/compiler/check/foreign.blood
+@@ -180,7 +180,7 @@ pub fn foreign_signature(env: blood.Sigs, row: u32, op: blood.SigOp) -> ForeignS
+         compiler.FfiKind.Indirect
+     } else { match foreign_check_objc(binding, symbol, params, ret, errno, op.variadic_from)? {
+         .Some(value) => value
+-        .None => if symbol == FOREIGN_RUNTIME_ARG { compiler.FfiKind.RuntimeArg } else if blood.c_symbol_ok(symbol) { compiler.FfiKind.Plain } else { fail whole }
++        .None => if symbol == FOREIGN_RUNTIME_ARG { compiler.FfiKind.RuntimeArg } else if blood.c_symbol_ok(symbol) || blood.wasm_import_split(symbol) is Option.Some { compiler.FfiKind.Plain } else { fail whole }
+     } }
+     if kind is compiler.FfiKind.RuntimeArg && !foreign_runtime_arg(params, ret, errno, op.variadic_from) { fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.RuntimeArg } }
+     let bare: str = blood.ffi_csig_symbol(symbol)
+diff --git a/compiler/check/sig/node/export.blood b/compiler/check/sig/node/export.blood
+index e2dfa678..ab456b11 100644
+--- a/compiler/check/sig/node/export.blood
++++ b/compiler/check/sig/node/export.blood
+@@ -320,7 +320,7 @@ priv fn sn_export_reject(msg: str) -> blood.Rejected {
+ /// parameters and return validated by `blood.check.export_signature`.
+ pub fn sn_export_check(deps: blood.Sigs, func: blood.DefFn, intrinsic: Option<str>, params: Vec<blood.SigParam>, ret: blood.TyId, needs: Vec<blood.SlotPath>, fails: Vec<blood.SlotPath>, types: blood.Types) fails { blood.Rejected } {
+     let Option.Some(c_name) = func.export_name else { return }
+-    if !blood.export_name_ok(c_name) {
++    if !blood.export_symbol_ok(c_name) {
+         fail sn_export_reject("@export(\"$c_name\"): invalid C symbol name (`main`, `environ`, `memory` and `__blood_` are reserved)")
+     }
+     if func.type_params.len() != 0 {
+diff --git a/compiler/codec/codec.blood b/compiler/codec/codec.blood
+index b5dd710f..7bc35221 100644
+--- a/compiler/codec/codec.blood
++++ b/compiler/codec/codec.blood
+@@ -662,7 +662,7 @@ priv fn read_const_export(bs: [u8], mut r: Reader) -> Option<str> fails { Malfor
+     r.at = r.at + 1
+     let at = r.at
+     let ename = item_text(bs, mut r)?
+-    if !blood.export_name_ok(ename) { fail Malformed { at } }
++    if !blood.export_symbol_ok(ename) { fail Malformed { at } }
+     Option.Some { value: ename }
+ }
+ 
+@@ -721,7 +721,7 @@ pub fn encode_into(d: blood.Def, mut out: Vec<u8>) fails { Unsupported, Malforme
+             out.push(def_tag_byte(DefTag.Const)); put_origin(mut out, origin); put_type(d, ty, mut out)?; put_expr(d, value, mut out)?
+             put_budget(mut out, budget, false)?
+             if export_name is Option.Some { value: ename } {
+-                if !blood.export_name_ok(ename) { fail Malformed { at: out.len() } }
++                if !blood.export_symbol_ok(ename) { fail Malformed { at: out.len() } }
+                 out.push(CONST_EXPORT_TRAILER); put_item_text(ename, mut out)?
+             }
+         }
+diff --git a/compiler/codec/function.blood b/compiler/codec/function.blood
+index eab20b52..4996738c 100644
+--- a/compiler/codec/function.blood
++++ b/compiler/codec/function.blood
+@@ -106,7 +106,7 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
+     let export_name: Option<str> = if (tail & TAIL_EXPORT) != 0 {
+         let exp_at = r.at
+         let ename = item_text(bs, mut r)?
+-        if !blood.export_name_ok(ename) { fail Malformed { at: exp_at } }
++        if !blood.export_symbol_ok(ename) { fail Malformed { at: exp_at } }
+         Option<str>.Some { value: ename }
+     } else { Option<str>.None }
+     let (target_mask, signal_safe): (u8, bool) = if (tail & TAIL_TARGET) != 0 {
+@@ -163,7 +163,7 @@ pub fn put_fn_at(d: blood.Def, f: blood.DefFn, mut out: Vec<u8>, base: u64) fail
+     for e in f.post { stack_put_expr(d, e, mut out, p, base + n + 1, ExprFrame { depth: 0 }, type_param_count)? }
+     stack_put_expr(d, f.body, mut out, p, base + n, ExprFrame { depth: 0 }, type_param_count)?
+     let export_flag: u8 = if f.export_name is Option.Some { value } {
+-        if !blood.export_name_ok(value) { fail Malformed { at: out.len() } }
++        if !blood.export_symbol_ok(value) { fail Malformed { at: out.len() } }
+         TAIL_EXPORT
+     } else { 0 }
+     let intrinsic_flag: u8 = if f.intrinsic is Option.Some { value } {
+diff --git a/compiler/codegen/export.blood b/compiler/codegen/export.blood
+index b302a315..f455c68d 100644
+--- a/compiler/codegen/export.blood
++++ b/compiler/codegen/export.blood
+@@ -568,7 +568,7 @@ pub fn classify_export_signature(m: BirModule, f: BirFunction, c_name: str) -> E
+     // The one rule for an `@export` symbol name, read where the wrapper is classified too: a name
+     // the attribute gate already refused (`main`, `environ`, `memory`, `__blood_`) can reach BIR
+     // from an older store, and the wrapper must refuse it rather than export a reserved symbol.
+-    if !blood.export_name_ok(c_name) { fail ExportFault { reason: "invalid @export C symbol name: $c_name" } }
++    if !blood.export_symbol_ok(c_name) { fail ExportFault { reason: "invalid @export C symbol name: $c_name" } }
+     if f.fails is Option.Some { fail export_fault(c_name, "fallible functions cannot be exported to C") }
+     let idx = ExportNominalIndex {}
+     let flat = DepthCache {}
+diff --git a/compiler/emit/shard/plan/scan.blood b/compiler/emit/shard/plan/scan.blood
+index 2d69d227..b1ac8b4c 100644
+--- a/compiler/emit/shard/plan/scan.blood
++++ b/compiler/emit/shard/plan/scan.blood
+@@ -564,9 +564,21 @@ pub fn emit_sig_binds_objc(sig: blood.Sig) -> bool {
+     }
+ }
+ 
++/// Whether any `@export` in `prog` carries a WebAssembly component name, so its host reaches memory
++/// through the canonical ABI and the runtime exports no allocator or trap record for it.
++priv fn emit_exports_component_name(prog: blood.query.ClosedBundle) -> bool {
++    let sig_n = prog.sigs.sig_count()
++    for cu in prog.units {
++        if prog.def_rows.get_cloned(cu.content) is Option.Some(sr) && sr.to_u64() < sig_n {
++            if prog.sigs.sig_view(sr.to_u64()).node is blood.SigNode.Fn { export_name: Option.Some(name), .. } && blood.wasm_name_ok(name) { return true }
++        }
++    }
++    false
++}
++
+ priv fn emit_build_rt_input(prog: blood.query.ClosedBundle, flags: EmitFlags, apple_objc: bool, move target_attrs: compiler.TargetCpuAttrs, move buf_flush_sym: Option<compiler.UnitSym>, move arena_release_sym: Option<compiler.UnitSym>) -> compiler.RtInput {
+     let arena_bytes: u64 = if prog.rt_mode is compiler.RtMode.HostExport { blood.link.ARENA_CAPACITY_BYTES } else { match flags.arena { ArenaUse.Used => blood.link.ARENA_CAPACITY_BYTES, ArenaUse.Absent => 0 } }
+-    compiler.RtInput { target: prog.target.clone(), arena_capacity_bytes: arena_bytes, unchecked_bounds: false, mode: prog.rt_mode, apple_objc, target_attrs, buf_flush_sym, arena_release_sym }
++    compiler.RtInput { target: prog.target.clone(), arena_capacity_bytes: arena_bytes, unchecked_bounds: false, mode: prog.rt_mode, apple_objc, target_attrs, buf_flush_sym, arena_release_sym, component: emit_exports_component_name(prog) }
+ }
+ 
+ /// The `RtShard` unit with its IR, rendered only once its `Key.ShardObj` receipt missed.
+diff --git a/compiler/ir/export_name.blood b/compiler/ir/export_name.blood
+index 02df2c02..8f3edbda 100644
+--- a/compiler/ir/export_name.blood
++++ b/compiler/ir/export_name.blood
+@@ -68,3 +68,54 @@ pub fn export_name_ok(name: str) -> bool {
+         name != "main" && name != "environ" && name != "memory" && !name.starts_with("__blood_")
+     }
+ }
++
++/// Prefix of the linker symbol [[wasm_name_symbol]] gives a WebAssembly name that is no C identifier.
++pub const WASM_NAME_SYMBOL_PREFIX: str = "blood_wasm_name."
++
++/// Whether `name` is a WebAssembly import or export name no C identifier can spell, such as
++/// `wasi:cli/run@0.3.0#run` or `[async-lift]add`. Only the component model's own punctuation is
++/// legal: the emitter writes the name inside a quoted LLVM attribute, so a quote, backslash, space
++/// or control byte would be IR of the package's choosing.
++pub fn wasm_name_ok(name: str) -> bool {
++    if name.len == 0 { return false }
++    let punctuated = false
++    for i in 0..name.len {
++        let b = name.byte(i)
++        if std.text.is_ascii_alnum(b) || b == '_' { continue }
++        if !(b == '-' || b == '.' || b == ':' || b == '/' || b == '@' || b == '#' || b == '[' || b == ']' || b == '$' || b == '+') { return false }
++        punctuated = true
++    }
++    punctuated
++}
++
++/// Whether `name` is a legal `@export("...")` name: a C identifier, or a WebAssembly name.
++pub fn export_symbol_ok(name: str) -> bool { export_name_ok(name) || wasm_name_ok(name) }
++
++/// The `(module, name)` a WebAssembly `extern service` binding `"module#name"` imports, or `None`
++/// for a C symbol. Neither half is empty, and the first `#` splits them.
++pub fn wasm_import_split(symbol: str) -> Option<(str, str)> {
++    if !wasm_name_ok(symbol) { return Option.None }
++    for i in 0..symbol.len {
++        if symbol.byte(i) == '#' {
++            if i == 0 || i + 1 == symbol.len { return Option.None }
++            return Option.Some((symbol[0..i].clone(), symbol[i + 1..symbol.len].clone()))
++        }
++    }
++    Option.None
++}
++
++/// The linker symbol of `name`: a C symbol is its own; a WebAssembly name spells every byte outside
++/// `[A-Za-z0-9]` as `_` and two hex digits, so distinct names keep distinct symbols.
++pub fn wasm_name_symbol(name: str) -> str {
++    if export_name_ok(name) || !wasm_name_ok(name) { return name.clone() }
++    let hex = "0123456789abcdef"
++    let out = WASM_NAME_SYMBOL_PREFIX.clone()
++    for i in 0..name.len {
++        let b = name.byte(i)
++        if std.text.is_ascii_alnum(b) { out.push(name[i..i + 1]); continue }
++        let hi = (b >> 4).to_u64()
++        let lo = (b & 15).to_u64()
++        out.push("_"); out.push(hex[hi..hi + 1]); out.push(hex[lo..lo + 1])
++    }
++    out
++}
+diff --git a/compiler/ir/wasm_name_tests.blood b/compiler/ir/wasm_name_tests.blood
+new file mode 100644
+index 00000000..e66187bd
+--- /dev/null
++++ b/compiler/ir/wasm_name_tests.blood
+@@ -0,0 +1,19 @@
++/// WebAssembly import and export names (`blood.wasm_name_ok`) and the linker symbols they become.
++namespace blood;
++
++test "a WebAssembly name is component punctuation and nothing that could leave a quoted attribute" {
++    assert wasm_name_ok("wasi:cli/run@0.3.0#run") && wasm_name_ok("[async-lift]add") && wasm_name_ok("$$root")
++    assert !wasm_name_ok("") && !wasm_name_ok("plain") && !wasm_name_ok("a\"b-c") && !wasm_name_ok("a\\b-c") && !wasm_name_ok("a b-c") && !wasm_name_ok("a\n-")
++    assert export_symbol_ok("plain") && !export_symbol_ok("memory") && !export_symbol_ok("__blood_x")
++}
++
++test "an import splits at its first # into two non-empty halves" {
++    assert wasm_import_split("$$root#[waitable-set-new]") is Option.Some((m, n)) && m == "$$root" && n == "[waitable-set-new]"
++    assert wasm_import_split("#x") is Option.None && wasm_import_split("x#") is Option.None && wasm_import_split("write") is Option.None
++}
++
++test "a linker symbol keeps C names and separates every WebAssembly name" {
++    assert wasm_name_symbol("write") == "write"
++    assert wasm_name_symbol("a-b") == "blood_wasm_name.a_2db"
++    assert wasm_name_symbol("a_2db-") != wasm_name_symbol("a-b-")
++}
+diff --git a/compiler/llvm/body/wasm.blood b/compiler/llvm/body/wasm.blood
+index 253ad75c..54293f49 100644
+--- a/compiler/llvm/body/wasm.blood
++++ b/compiler/llvm/body/wasm.blood
+@@ -195,6 +195,8 @@ priv fn record_wasm_host_export_demands(mut traps: TrapSiteTable, sym: str, m: B
+     // A signal-safe callback or internal runtime hook is no host entry: it never demands the allocator or trap exports.
+     if f.signal_safe { return }
+     if f.export_name is Option.Some(c_name) && blood.internal_runtime_symbol(c_name) { return }
++    // A component host reaches memory through the canonical ABI, never Blood's allocator or trap record.
++    if f.export_name is Option.Some(c_name) && blood.wasm_name_ok(c_name) { return }
+     if wasm_is_rt_internal_sym(sym) && f.export_name is Option.None { return }
+     if wasm_fn_demands_alloc_exports(m, mut memo, f, ops) {
+         traps.sites.push(decl_row("@blood_alloc", "declare ptr @blood_alloc(i32, i32) nounwind"))
+diff --git a/compiler/llvm/llvm_unit.blood b/compiler/llvm/llvm_unit.blood
+index b3e672c2..711ef88d 100644
+--- a/compiler/llvm/llvm_unit.blood
++++ b/compiler/llvm/llvm_unit.blood
+@@ -296,8 +296,9 @@ priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, m
+         if target is LlvmTarget.Wasm32Unknown && (input.rt_mode is RtMode.Library || input.rt_mode is RtMode.HostExport) && !run.ctx.f.signal_safe && !wasm_internal {
+             record_wasm_host_export_demands(mut e.traps, "@$c_name", m, mut e.memo, run.ctx.f, run.ops, wrapper_had_trap)
+         }
+-        bodies.push(text_def_row("@$c_name", wrap_ir, false))
+-        if target_is_wasm(target) && !wasm_internal { bodies.push(used_row("@$c_name")) }
++        let c_sym = blood.wasm_name_symbol(c_name)
++        bodies.push(text_def_row("@$c_sym", wrap_ir, false))
++        if target_is_wasm(target) && !wasm_internal { bodies.push(used_row("@$c_sym")) }
+     }
+     // Pin `@__blood_hot_unwind` through a retained pointer constant in `--dylib` (`RtMode.Shared`)
+     // images that publish hot leases so a pre-patch `--export-rt` host fails `dlopen` eagerly
+diff --git a/compiler/llvm/llvm_unit_input.blood b/compiler/llvm/llvm_unit_input.blood
+index 579402fa..2fa08436 100644
+--- a/compiler/llvm/llvm_unit_input.blood
++++ b/compiler/llvm/llvm_unit_input.blood
+@@ -250,8 +250,10 @@ pub fn unit_blob_key(domain: str, emitter: UnitEmitterId, text: str) -> DefHash
+ 
+ /// `ignore_site`: `@__blood_rt_trap` reports every trap at `@.rt_site` and never reads its `site`
+ /// word, for a native comptime library whose sites are folded VM integers, not record addresses.
++/// `component`: some `@export` carries a WebAssembly component name, so a freestanding runtime
++/// exports no `blood_alloc`, `blood_free` or `__blood_last_trap_ptr`.
+ @derive(bind.Pack)
+-pub struct RtInput { target: str, arena_capacity_bytes: u64, unchecked_bounds: bool, apple_objc: bool = false, mode: RtMode = RtMode.Program, target_attrs: TargetCpuAttrs = TargetCpuAttrs {}, buf_flush_sym: Option<UnitSym> = Option<UnitSym>.None, ignore_site: bool = false, arena_release_sym: Option<UnitSym> = Option<UnitSym>.None }
++pub struct RtInput { target: str, arena_capacity_bytes: u64, unchecked_bounds: bool, apple_objc: bool = false, mode: RtMode = RtMode.Program, target_attrs: TargetCpuAttrs = TargetCpuAttrs {}, buf_flush_sym: Option<UnitSym> = Option<UnitSym>.None, ignore_site: bool = false, arena_release_sym: Option<UnitSym> = Option<UnitSym>.None, component: bool = false }
+ 
+ pub fn rt_input_target(rt: RtInput) -> LlvmTarget fails { BodyGap } {
+     target_from_triple(rt.target) ?? fail BodyGap { reason: "unknown target triple in RtInput: ${rt.target}" }
+@@ -366,7 +368,7 @@ pub fn verify_unit_input(input: UnitInput) fails { BodyGap } {
+         try { check_export_signature(nominal_unit_module(input.types, input.structs, input.enums, 1), input.function, c_name)? } catch {
+             ExportFault { reason } => fail BodyGap { reason }
+         }
+-        claim_raw_sym_set(mut seen_syms, mut has_derived, "@$c_name", "export")?
++        claim_raw_sym_set(mut seen_syms, mut has_derived, "@${blood.wasm_name_symbol(c_name)}", "export")?
+     }
+     if input.function.fails is Option.Some(fen) {
+         let fe = input.self_sym.fail_exit_sym ?? fail BodyGap { reason: "missing self fail_exit symbol in UnitInput" }
+diff --git a/compiler/llvm/llvm_unit_input/verify.blood b/compiler/llvm/llvm_unit_input/verify.blood
+index 88ebeec2..0ccca1a0 100644
+--- a/compiler/llvm/llvm_unit_input/verify.blood
++++ b/compiler/llvm/llvm_unit_input/verify.blood
+@@ -619,9 +619,9 @@ priv fn check_batch_unit_in(input: UnitInput, tables: UnitTableCheck, callees: V
+         try { check_export_signature(export_mod, f, c_name)? } catch {
+             ExportFault { reason } => fail BodyGap { reason }
+         }
+-        check_unclaimed_sym(rt.syms, "@$c_name", "export")?
+-        claim_raw_sym_set(mut seen_syms, mut has_derived, "@$c_name", "export")?
+-        check_unclaimed_sym(tables.const_syms, "@$c_name", "export")?
++        check_unclaimed_sym(rt.syms, "@${blood.wasm_name_symbol(c_name)}", "export")?
++        claim_raw_sym_set(mut seen_syms, mut has_derived, "@${blood.wasm_name_symbol(c_name)}", "export")?
++        check_unclaimed_sym(tables.const_syms, "@${blood.wasm_name_symbol(c_name)}", "export")?
+     }
+     let has_clashes = tables.enum_clashes.len() > 0u64
+     let masked: Vec<u32> = Vec.new()
+diff --git a/compiler/llvm/llvm_wasm_rt_tests.blood b/compiler/llvm/llvm_wasm_rt_tests.blood
+index c8a0eee0..7166ce53 100644
+--- a/compiler/llvm/llvm_wasm_rt_tests.blood
++++ b/compiler/llvm/llvm_wasm_rt_tests.blood
+@@ -1543,3 +1543,12 @@ test "freestanding TLS globals use rt_tls_model across targets and modes" {
+         assert ir.contains("@__blood_export_frame = ${link}${want_tls} global ptr null, align 8\n")
+     }
+ }
++
++test "a component's runtime exports no allocator or trap record, a plain library's does" {
++    for mode in [RtMode.Library, RtMode.HostExport] {
++        let plain = RtInput { target: "wasm32-unknown-unknown", arena_capacity_bytes: 65536, unchecked_bounds: false, mode }.emit_wasm_rt_ir()?
++        let component = RtInput { target: "wasm32-unknown-unknown", arena_capacity_bytes: 65536, unchecked_bounds: false, mode, component: true }.emit_wasm_rt_ir()?
++        assert plain.contains("\"wasm-export-name\"=\"blood_alloc\"") && plain.contains("@llvm.used")
++        assert !component.contains("wasm-export-name") && !component.contains("@llvm.used")
++    }
++}
+diff --git a/compiler/llvm/runtime/freestanding.blood b/compiler/llvm/runtime/freestanding.blood
+index f290dbae..e419ae40 100644
+--- a/compiler/llvm/runtime/freestanding.blood
++++ b/compiler/llvm/runtime/freestanding.blood
+@@ -88,11 +88,11 @@ priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, pages: FreestandingP
+         RtMode.Library | RtMode.HostExport => FreestandingExportFrame.Tracked
+         RtMode.Program | RtMode.Resident | RtMode.Shared => FreestandingExportFrame.Omitted
+     }
+-    let host_exports: FreestandingHostExports = match rt.mode {
++    let host_exports: FreestandingHostExports = if rt.component { FreestandingHostExports.Omitted } else { match rt.mode {
+         RtMode.Program | RtMode.Resident | RtMode.Shared => FreestandingHostExports.Omitted
+         RtMode.HostExport => FreestandingHostExports.Anchored
+         RtMode.Library => if rt.arena_capacity_bytes > 0 { FreestandingHostExports.Anchored } else { FreestandingHostExports.OnDemand }
+-    }
++    } }
+     let layout = shard_layout(target)
+     let link = rt_visibility(rt.mode)
+     let out = str_cap_seed(64000u64, "source_filename = \"blood\"\n; Freestanding ${triple} runtime\n")
+diff --git a/compiler/llvm/runtime/libc.blood b/compiler/llvm/runtime/libc.blood
+index 5baebad7..352ad095 100644
+--- a/compiler/llvm/runtime/libc.blood
++++ b/compiler/llvm/runtime/libc.blood
+@@ -42,6 +42,7 @@ pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
+     if t is LlvmTarget.Aarch64Android && symbol == "__errno_location" {
+         return Option.Some("__errno")
+     }
++    if blood.wasm_import_split(symbol) is Option.Some { return Option.Some(blood.wasm_name_symbol(symbol)) }
+     Option.None
+ }
+ 
+@@ -50,6 +51,7 @@ pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
+ /// On Windows this traps only Darwin-only and Linux-only symbols, never POSIX symbols that a
+ /// Win32 compatibility shim or MSVC CRT may supply. // kaizen:allow-compat
+ pub fn target_lacks_c_symbol(t: LlvmTarget, symbol: str) -> bool {
++    if symbol.starts_with(blood.WASM_NAME_SYMBOL_PREFIX) { return !target_is_wasm(t) }
+     if target_is_darwin(t) {
+         is_linux_only(symbol)
+     } else if target_is_windows(t) || target_is_wasm(t) {
+@@ -208,6 +210,9 @@ pub fn extern_c_sig(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, sig: CSigna
+     } else {
+         c_extern_unwind_attrs(t)
+     }
++    if target_is_wasm(t) && blood.wasm_import_split(sig.symbol) is Option.Some((module, name)) {
++        attrs = "$attrs \"wasm-import-module\"=\"$module\" \"wasm-import-name\"=\"$name\""
++    }
+     let sym: str = target_c_symbol_alias(t, sig.symbol) ?? sig.symbol.clone()
+     RtCSig { sym, ret, params: joined, attrs }
+ }
+diff --git a/compiler/llvm/unit/export.blood b/compiler/llvm/unit/export.blood
+index f47e6fa3..eb73ffd1 100644
+--- a/compiler/llvm/unit/export.blood
++++ b/compiler/llvm/unit/export.blood
+@@ -1257,7 +1257,8 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
+         ExportEh.MaskOnly => " personality ptr @__objc_personality_v0"
+         ExportEh.None => ""
+     }
+-    let header: str = "define ${dll}ccc $c_ret @${syms.c_name}(${c_join(st.c_params)}) ${loop_align(t.looped)}${wasm_attr}#0${pers_suffix}"
++    let c_sym: str = blood.wasm_name_symbol("${syms.c_name}")
++    let header: str = "define ${dll}ccc $c_ret @${c_sym}(${c_join(st.c_params)}) ${loop_align(t.looped)}${wasm_attr}#0${pers_suffix}"
+     // An embedded library refuses one call instead of killing its host: every entry the process can
+     // reach gets the trap firewall, and an arena the thread opened stays with the thread. Each
+     // guarded entry arms its own boundary even under an outer one, so a trap never `_longjmp`s
+diff --git a/compiler/resolve/items_more.blood b/compiler/resolve/items_more.blood
+index b3004a59..5e19789f 100644
+--- a/compiler/resolve/items_more.blood
++++ b/compiler/resolve/items_more.blood
+@@ -87,8 +87,8 @@ priv fn item_export(c: Ctx, a: blood.SurfaceAttr, prev: Option<str>, prev_span:
+         blood.SurfaceExprKind.Lit { spelling } => attr_text(spelling, a.span)?
+         _ => fail word_reject(blood.Code.ExternSignature, a.span, "@${a.path} symbol name must be a string literal")
+     }
+-    if !blood.export_name_ok(name) {
+-        fail word_reject(blood.Code.ExternSignature, a.span, "invalid @${a.path} symbol name `$name`: must be an ASCII C identifier ([A-Za-z_][A-Za-z0-9_]*) other than the reserved `main`, `environ`, `memory` or a `__blood_` name")
++    if !(if a.path == "export" { blood.export_symbol_ok(name) } else { blood.export_name_ok(name) }) {
++        fail word_reject(blood.Code.ExternSignature, a.span, "invalid @${a.path} symbol name `$name`: must be an ASCII C identifier ([A-Za-z_][A-Za-z0-9_]*) other than the reserved `main`, `environ`, `memory` or a `__blood_` name (an @export may also be a WebAssembly name such as `wasi:cli/run@0.3.0#run`)")
+     }
+     // `@export` never claims a runtime hook; `@c_fn` may define one only in the std or compiler realm.
+     if blood.is_internal_export_hook(name) && (a.path == "export" || !in_std_realm_trusted(c.ns, c.self_key.bind_ns, c.path, c.trust)) {
+diff --git a/compiler/syntax/parse/item.blood b/compiler/syntax/parse/item.blood
+index f9bc871f..da4e1756 100644
+--- a/compiler/syntax/parse/item.blood
++++ b/compiler/syntax/parse/item.blood
+@@ -133,7 +133,7 @@ priv fn item_symbol(mut c: ParseCursor, mut tree: Surface, variadic_from: Option
+     item_end(mut c, "end of extern signature")?
+     let SurfaceStringPart.Text { decoded } = parts.pop() ?? fail parse_gap(t.span.lo, "expected a literal C symbol") else { fail parse_gap(t.span.lo, "expected a literal C symbol") }
+     if !(ffi_binding(decoded) is FfiBinding.Plain) { fail parse_gap(t.span.lo, "a C symbol cannot spell an @indirect, @c_symbol, @objc, @objc_super, @objc_class or @objc_block binding; write the attribute") }
+-    if !c_symbol_ok(decoded) { fail parse_gap(t.span.lo, "a C symbol is a letter or `_`, then letters, digits, `_`, `$` or `.`") }
++    if !(c_symbol_ok(decoded) || wasm_import_split(decoded) is Option.Some) { fail parse_gap(t.span.lo, "a C symbol is a letter or `_`, then letters, digits, `_`, `$` or `.`; a WebAssembly import is `module#name`") }
+     SurfaceSymbol { name: decoded, variadic_from, ptr_params }
+ }
+ 
