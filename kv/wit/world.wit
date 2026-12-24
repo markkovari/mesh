@@ -1,0 +1,7 @@
+package demo:kv;
+
+/// GET /{key} reads and PUT /{key} writes one NATS KV entry.
+world kv {
+  import wasmcloud:keyvalue/store@0.2.0;
+  export wasi:http/handler@0.3.2;
+}

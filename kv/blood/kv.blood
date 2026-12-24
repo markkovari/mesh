@@ -1,0 +1,213 @@
+/// GET /{key} reads and PUT /{key} writes one entry of the NATS KV bucket.
+/// Addresses into linear memory cross as `u32`, so bytes the host delivered go back out uncopied.
+namespace kv
+
+/// Out-parameters, zeroed by us: the host writes only a discriminant's first byte.
+@repr(C)
+struct Pair { a: u32, b: u32 }
+@repr(C)
+struct Quad { tag: u32, a: u32, b: u32, c: u32 }
+/// Room for `result<_, error-code>`; all zero is `ok`, and `ok(none)` for trailers.
+@repr(C)
+struct Done { a: u64, b: u64, c: u64, d: u64, e: u64 }
+
+extern service Heap {
+    fn realloc(at: u32, size: u32) -> u32 = "realloc";
+    fn free(at: u32) = "free";
+}
+
+extern service Task {
+    fn set_new() -> u32 = "$$root#[waitable-set-new]";
+    fn set_wait(set: u32, mut event: Pair) -> u32 = "$$root#[waitable-set-wait]";
+    fn set_drop(set: u32) = "$$root#[waitable-set-drop]";
+    fn join(waitable: u32, set: u32) = "$$root#[waitable-join]";
+}
+
+extern service Kv {
+    fn open(name: [u8], mut out: Quad) = "wasmcloud:keyvalue/store@0.2.0#open";
+    fn get(bucket: u32, key: u32, len: u32, mut out: Quad) = "wasmcloud:keyvalue/types@0.2.0#[method]bucket.get";
+    fn set(bucket: u32, key: u32, len: u32, value: u32, size: u32, options: u32, has_ttl: u32, ttl: u64, if_absent: u32, mut out: Quad) = "wasmcloud:keyvalue/types@0.2.0#[method]bucket.set";
+    fn drop(bucket: u32) = "wasmcloud:keyvalue/types@0.2.0#[resource-drop]bucket";
+}
+
+extern service Http {
+    fn fields() -> u32 = "wasi:http/types@0.3.2#[constructor]fields";
+    fn method(request: u32, mut out: Quad) = "wasi:http/types@0.3.2#[method]request.get-method";
+    fn path(request: u32, mut out: Quad) = "wasi:http/types@0.3.2#[method]request.get-path-with-query";
+    fn drop_request(request: u32) = "wasi:http/types@0.3.2#[resource-drop]request";
+
+    fn received_new() -> u64 = "wasi:http/types@0.3.2#[future-new-0][static]request.consume-body";
+    fn received_write(writable: u32, value: Done) -> u32 = "wasi:http/types@0.3.2#[async-lower][future-write-0][static]request.consume-body";
+    fn received_drop(writable: u32) = "wasi:http/types@0.3.2#[future-drop-writable-0][static]request.consume-body";
+    fn consume(request: u32, received: u32, mut out: Pair) = "wasi:http/types@0.3.2#[static]request.consume-body";
+    fn body_read(body: u32, into: u32, room: u32) -> u32 = "wasi:http/types@0.3.2#[async-lower][stream-read-1][static]request.consume-body";
+    fn body_drop(body: u32) = "wasi:http/types@0.3.2#[stream-drop-readable-1][static]request.consume-body";
+    fn body_trailers_drop(trailers: u32) = "wasi:http/types@0.3.2#[future-drop-readable-2][static]request.consume-body";
+
+    fn contents_new() -> u64 = "wasi:http/types@0.3.2#[stream-new-0][static]response.new";
+    fn contents_write(writable: u32, from: u32, len: u32) -> u32 = "wasi:http/types@0.3.2#[async-lower][stream-write-0][static]response.new";
+    fn contents_drop(writable: u32) = "wasi:http/types@0.3.2#[stream-drop-writable-0][static]response.new";
+    fn trailers_new() -> u64 = "wasi:http/types@0.3.2#[future-new-1][static]response.new";
+    fn trailers_write(writable: u32, value: Done) -> u32 = "wasi:http/types@0.3.2#[async-lower][future-write-1][static]response.new";
+    fn trailers_drop(writable: u32) = "wasi:http/types@0.3.2#[future-drop-writable-1][static]response.new";
+    fn sent_drop(sent: u32) = "wasi:http/types@0.3.2#[future-drop-readable-2][static]response.new";
+    fn response(headers: u32, has_contents: u32, contents: u32, trailers: u32, mut out: Pair) = "wasi:http/types@0.3.2#[static]response.new";
+    fn status(response: u32, code: u32) -> u32 = "wasi:http/types@0.3.2#[method]response.set-status-code";
+    fn give(is_err: u32, response: u32, a: u32, b: u64, c: u32, d: u32, e: u32, f: u32) = "[export]wasi:http/handler@0.3.2#[task-return]handle";
+}
+
+const BUCKET: str = "bench"
+const BLOCKED: u32 = 0xffff_ffff
+const EXIT: u32 = 0
+const GET: u32 = 0
+const PUT: u32 = 3
+const OTHER: u32 = 9
+
+struct Reply { status: u32, has_body: bool, at: u32, len: u32 }
+
+fn only(status: u32) -> Reply { Reply { status: status, has_body: false, at: 0, len: 0 } }
+fn quad() -> Quad { Quad { tag: 0, a: 0, b: 0, c: 0 } }
+fn done() -> Done { Done { a: 0, b: 0, c: 0, d: 0, e: 0 } }
+fn low(ends: u64) -> u32 { (ends & 0xffff_ffff).to_u32() }
+fn high(ends: u64) -> u32 { (ends >> 32).to_u32() }
+/// Frees a list the host allocated; an empty one may have no allocation.
+fn release(at: u32, len: u32) needs { Heap } { if len != 0 { Heap.free(at) } }
+
+/// A copy's final `count << 4 | status`; waits when the peer was not ready. Status 0 is still open.
+fn settle(code: u32, waitable: u32) -> u32 needs { Task } {
+    if code != BLOCKED { return code }
+    let set = Task.set_new()
+    Task.join(waitable, set)
+    let event = Pair { a: 0, b: 0 }
+    Task.set_wait(set, mut event)
+    Task.join(waitable, 0)
+    Task.set_drop(set)
+    event.b
+}
+
+/// The bucket's handle, or 0 (never a valid handle).
+fn open() -> u32 needs { Kv, Heap } {
+    let out = quad()
+    Kv.open(BUCKET, mut out)
+    if out.tag & 255 == 0 { return out.a }
+    drop_error(out)
+    0
+}
+
+/// Frees the message of `error.other`, the only case that carries one.
+fn drop_error(out: Quad) needs { Heap } { if out.a & 255 == 7 { release(out.b, out.c) } }
+
+fn read(key: u32, len: u32) -> Reply needs { Kv, Heap } {
+    let bucket = open()
+    if bucket == 0 { return only(500) }
+    let out = quad()
+    Kv.get(bucket, key, len, mut out)
+    Kv.drop(bucket)
+    if out.tag & 255 != 0 {
+        drop_error(out)
+        return only(500)
+    }
+    if out.a & 255 == 0 { return only(404) }
+    Reply { status: 200, has_body: true, at: out.b, len: out.c }
+}
+
+/// Takes `request`.
+fn write(key: u32, len: u32, request: u32) -> Reply needs { Kv, Heap, Http, Task } {
+    let received = Http.received_new()
+    let body = Pair { a: 0, b: 0 }
+    Http.consume(request, low(received), mut body)
+    let room: u32 = 4096
+    let value = Heap.realloc(0, room)
+    let size: u32 = 0
+    loop {
+        if size == room {
+            room = room * 2
+            value = Heap.realloc(value, room)
+        }
+        let got = settle(Http.body_read(body.a, value + size, room - size), body.a)
+        size += got >> 4
+        if got & 15 != 0 { break }
+    }
+    Http.body_drop(body.a)
+    Http.body_trailers_drop(body.b)
+    settle(Http.received_write(high(received), done()), high(received))
+    Http.received_drop(high(received))
+
+    let bucket = open()
+    let out = quad()
+    if bucket != 0 {
+        Kv.set(bucket, key, len, value, size, 0, 0, 0, 0, mut out)
+        Kv.drop(bucket)
+    }
+    Heap.free(value)
+    if bucket == 0 { return only(500) }
+    if out.tag & 255 == 0 { return only(204) }
+    drop_error(out)
+    only(500)
+}
+
+/// Returns the response, then feeds its body and trailers.
+fn respond(reply: Reply) needs { Http, Task, Heap } {
+    let contents: u64 = 0
+    if reply.has_body { contents = Http.contents_new() }
+    let trailers = Http.trailers_new()
+    let has: u32 = if reply.has_body { 1 } else { 0 }
+    let made = Pair { a: 0, b: 0 }
+    Http.response(Http.fields(), has, low(contents), low(trailers), mut made)
+    Http.status(made.a, reply.status)
+    Http.sent_drop(made.b)
+    Http.give(0, made.a, 0, 0, 0, 0, 0, 0)
+    if reply.has_body {
+        let at: u32 = 0
+        while at < reply.len {
+            let put = settle(Http.contents_write(high(contents), reply.at + at, reply.len - at), high(contents))
+            at += put >> 4
+            if put & 15 != 0 { break }
+        }
+        Http.contents_drop(high(contents))
+        release(reply.at, reply.len)
+    }
+    settle(Http.trailers_write(high(trailers), done()), high(trailers))
+    Http.trailers_drop(high(trailers))
+}
+
+/// Where the key sits in a request path: after the leading slashes, before any query.
+fn key_span(path: std.ffi.Ptr<u8>, len: u64) -> (u64, u64) needs { std.Unsafe } {
+    let from: u64 = 0
+    while from < len && path.read_at(from) == '/' { from += 1 }
+    let to = from
+    while to < len && path.read_at(to) != '?' { to += 1 }
+    (from, to)
+}
+
+@export("[async-lift]wasi:http/handler@0.3.2#handle")
+pub fn handle(request: u32) -> u32 {
+    provide { std.Unsafe, Kv, Heap, Http, Task } { serve(request) }
+    EXIT
+}
+
+fn serve(request: u32) needs { Kv, Heap, Http, Task, std.Unsafe } {
+    let method = quad()
+    Http.method(request, mut method)
+    let verb = method.tag & 255
+    if verb == OTHER { release(method.a, method.b) }
+    let path = quad()
+    Http.path(request, mut path)
+    let (from, to) = key_span(std.ffi.Ptr.from_raw<u8>(path.a.to_u64()), path.b.to_u64())
+    let key = path.a + from.to_u32()
+    let len = (to - from).to_u32()
+    let reply = only(405)
+    if len == 0 { reply = only(400) }
+    if len != 0 && verb == GET { reply = read(key, len) }
+    if len != 0 && verb == PUT { reply = write(key, len, request) } else { Http.drop_request(request) }
+    release(path.a, path.b)
+    respond(reply)
+}
+
+/// Required beside a callback-ABI export; `handle` waits in place and always returns EXIT.
+@export("[callback][async-lift]wasi:http/handler@0.3.2#handle")
+pub fn handle_callback(event: u32, waitable: u32, code: u32) -> u32 { EXIT }
+
+/// Where the host puts the strings and lists it returns. `malloc` already aligns for any of them.
+@export("cabi_realloc")
+pub fn cabi_realloc(at: u32, old: u32, align: u32, size: u32) -> u32 needs { Heap } { Heap.realloc(at, size) }

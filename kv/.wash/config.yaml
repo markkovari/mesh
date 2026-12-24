@@ -1,0 +1,13 @@
+# From kv/: nats-server -js; nats kv add bench; wash dev. Swap component_path for kv_rust.wasm or kv_ts.wasm.
+build:
+  command: "true"
+  component_path: ../build/kv_blood.wasm
+dev:
+  address: 127.0.0.1:8000
+  host_interfaces:
+    # Without this entry wash silently uses an in-memory store instead of NATS.
+    - namespace: wasmcloud
+      package: keyvalue
+      interfaces: [store]
+      version: "0.2.0"
+      config: { backend: nats, url: "nats://127.0.0.1:4222" }

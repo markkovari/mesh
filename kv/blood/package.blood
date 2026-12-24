@@ -1,0 +1,8 @@
+Package {
+    name: "kv"
+    src: "."
+    entry: "kv"
+    deps: []
+    caps: []
+    ffi: Ffi { symbols: ["$$root#*", "wasi:http/types@0.3.2#*", "[export]wasi:http/handler@0.3.2#*", "wasmcloud:keyvalue/store@0.2.0#*", "wasmcloud:keyvalue/types@0.2.0#*", "[async-lift]wasi:http/handler@0.3.2#handle", "[callback][async-lift]wasi:http/handler@0.3.2#handle", "cabi_realloc", "malloc", "realloc", "free"] }
+}

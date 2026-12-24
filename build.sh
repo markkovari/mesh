@@ -20,4 +20,6 @@ cargo build -q --release --target wasm32-wasip2 --manifest-path pipeline/source/
 wac compose pipeline/pipeline.wac -o build/pipeline.wasm \
   -d demo:source=build/target/wasm32-wasip2/release/source.wasm -d demo:upper=build/upper.wasm -d demo:app=build/app.wasm
 
+component kv/blood kv kv/wit kv
+mv build/kv.wasm build/kv_blood.wasm
 echo "wasmtime run build/hello.wasm; wasmtime run build/pipeline.wasm"
