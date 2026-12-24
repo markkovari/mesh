@@ -1,0 +1,260 @@
+/// Whoever joins NATS runs the components stored in NATS, each in its own stock `wasmtime` process.
+///
+///   nats kv put components NAME < app.wasm      deploy or update; every node runs it
+///   nats kv put components NAME.copies 2        only the 2 best-ranked nodes do
+///   nats kv del components NAME                 remove
+///
+/// NATS_ADDR (127.0.0.1:4222), NATS_TOKEN, WASMTIME (wasmtime), MESH_DIR (.mesh), and HTTP: a node with
+/// HTTP=addr:port also serves the component named `gateway` there.
+namespace node
+
+const TICK_NS: u64 = 1_000_000_000
+/// A node not heard from for this long is gone; heartbeats go out every tick.
+const NODE_TTL_NS: u64 = 5_000_000_000
+/// Ticks a component outlives its replacement or its move elsewhere, so the other side is serving first.
+const HANDOVER: u32 = 4
+/// How long after its start a component that died is started again.
+const RETRY_NS: u64 = 5_000_000_000
+const GATEWAY: str = "gateway"
+
+struct App { digest: str, path: str }
+struct Running { name: str, digest: str, child: std.sys.IoChild, unwanted: u32 }
+struct Config { addr: str, token: str, wasmtime: str, dir: str, http: str }
+
+struct State {
+    id: str,
+    config: Config,
+    apps: Map<str, App>,
+    copies: Map<str, u64>,
+    nodes: Map<str, u64>,
+    started: Map<str, u64>,
+    running: Vec<Running>,
+}
+
+fn text(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+fn State.wants(s: State, name: str) -> bool {
+    if name == GATEWAY { return s.config.http.len() != 0 }
+    place.chosen(s.id, s.nodes.keys_view(), name, s.copies.lookup(name) ?? 0xffff_ffff)
+}
+
+/// Whether the current version of `name` runs here.
+fn State.current(s: State, name: str) -> bool {
+    for r in s.running { if r.name == name && s.apps.get_view(name) is .Some(app) && app.digest == r.digest { return true } }
+    false
+}
+
+/// A change to `components`: a deploy, a copy count or a removal.
+fn State.stored(mut s: State, key: [u8], body: [u8], removed: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let dot = key.find_byte(0, key.len, '.')
+    if !place.valid(key[0..dot]) { return }
+    let name = text(key[0..dot])
+    if dot != key.len {
+        if text(key[dot..key.len]) != ".copies" { return }
+        let n = nats.number(body)
+        if removed || n == 0 { s.copies.remove(name) } else { s.copies.insert(name, n) }
+        return
+    }
+    if removed {
+        s.apps.remove(name)
+        return
+    }
+    let digest = place.hex(std.crypto.sha256(body), 6)
+    if s.apps.get_view(name) is .Some(app) && app.digest == digest { return }
+    let path = "${s.config.dir}/${name}-${digest}.wasm"
+    let copy = std.bytes.Bytes.new()
+    copy.push_bytes(body)
+    try {
+        std.sys.Fs.write(path, copy.into_vec())?
+        s.apps.insert(name.clone(), App { digest: digest, path: path })
+        let _ = s.started.remove(name)
+    } catch { std.sys.IoError { .. } => say("${name}: cannot write ${path}") }
+}
+
+fn State.start(mut s: State, name: str, now: u64) needs { std.sys.Process, std.sys.Stdio } {
+    let .Some(app) = s.apps.get_view(name) else { return }
+    let args: Vec<str> = []
+    let gateway = name == GATEWAY
+    args.push(if gateway { "serve" } else { "run" })
+    for a in ["-S", "cli,http,p3,inherit-network", "-W", "component-model-async,max-memory-size=134217728", "--env", "NATS_ADDR=${s.config.addr}"] { args.push(a.clone()) }
+    // By name only: wasmtime reads the value from its environment, so it stays off the command line.
+    if s.config.token.len() != 0 { for a in ["--env", "NATS_TOKEN"] { args.push(a.clone()) } }
+    // The gateway blocks its instance while it waits, so a request must never queue behind another in there.
+    // The timeout frees instances whose app never answers; Wasmtime allows 1000, and at that limit every app is down.
+    if gateway { for a in ["-W", "timeout=30s", "--max-instance-concurrent-reuse-count", "1", "--addr", "${s.config.http}"] { args.push(a.clone()) } } else { for a in ["--env", "APP=${name}"] { args.push(a.clone()) } }
+    args.push(app.path.clone())
+    let cmd = std.sys.Command { program: s.config.wasmtime.clone(), args: args, cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let digest = app.digest.clone()
+    s.started.insert(name.clone(), now)
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        say("${s.id} runs ${name} ${digest}")
+        s.running.push(Running { name: name.clone(), digest: digest, child: child, unwanted: 0 })
+    } catch { std.sys.IoError { .. } => say("${name}: cannot start ${s.config.wasmtime}") }
+}
+
+/// Moves this node towards what it should run.
+fn State.tick(mut s: State, now: u64, leaving: bool) needs { std.sys.Process, std.sys.Stdio } {
+    let silent: Vec<str> = []
+    for id in s.nodes.keys_view() { if id != s.id && now - (s.nodes.lookup(id) ?? 0) > NODE_TTL_NS { silent.push(id.clone()) } }
+    for id in silent { s.nodes.remove(id) }
+
+    let i: u64 = 0
+    while i < s.running.len() {
+        let exited = (try s.running[i].child.try_wait()).ok() is .Some(.Some(_))
+        if exited { s.end(i, "exited") } else { i += 1 }
+    }
+
+    if !leaving {
+        let missing: Vec<str> = []
+        for name in s.apps.keys_view() {
+            let resting = s.started.lookup(name) is .Some(at) && now - at < RETRY_NS
+            if s.wants(name) && !resting && !s.current(name) { missing.push(name.clone()) }
+        }
+        for name in missing {
+            // Two gateways cannot share the port, so its old version goes first: a short gap in HTTP on this node.
+            if name == GATEWAY {
+                let old: u64 = 0
+                while old < s.running.len() { if s.running[old].name == name { s.end(old, "replaced") } else { old += 1 } }
+            }
+            s.start(name, now)
+        }
+    }
+
+    i = 0
+    while i < s.running.len() {
+        let name = s.running[i].name.clone()
+        let same = s.apps.get_view(name) is .Some(app) && app.digest == s.running[i].digest
+        // An outdated version stays until the new one runs.
+        let wanted = !leaving && s.apps.contains(name) && s.wants(name) && (same || !s.current(name))
+        s.running[i].unwanted = if wanted { 0 } else { s.running[i].unwanted + 1 }
+        if s.running[i].unwanted > HANDOVER { s.end(i, "dropped") } else { i += 1 }
+    }
+}
+
+/// Stops the process at `i`, if it still runs, and forgets it.
+fn State.end(mut s: State, i: u64, why: str) needs { std.sys.Process, std.sys.Stdio } {
+    let gone = try { s.running.swap_remove(i)? } catch { std.NotFound { .. } => return }
+    let Running { name, digest, child, .. } = gone
+    say("${s.id}: ${name} ${digest} ${why}")
+    child.abort()
+}
+
+fn State.heard(mut s: State, buf: [u8], f: nats.Frame, now: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let headers = buf[f.headers.0..f.headers.1]
+    let body = buf[f.body.0..f.body.1]
+    // An answer to the initial load names the original subject in a header.
+    let original = nats.header(headers, "Nats-Subject")
+    let subject = if original.len == 0 { buf[f.subject.0..f.subject.1] } else { original }
+    let kv = "$$KV.components."
+    let joined = "mesh.node."
+    let left = "mesh.leave."
+    if nats.starts(subject, 0, kv) { s.stored(subject[kv.len()..subject.len], body, nats.header(headers, "KV-Operation").len != 0) }
+    if nats.starts(subject, 0, joined) { s.nodes.insert(text(subject[joined.len()..subject.len]), now) }
+    if nats.starts(subject, 0, left) { let _ = s.nodes.remove(text(subject[left.len()..subject.len])) }
+}
+
+const BUCKET: str = "{\"name\":\"KV_components\",\"subjects\":[\"$$KV.components.>\"],\"max_msgs_per_subject\":1,\"allow_direct\":true,\"allow_rollup_hdrs\":true,\"deny_delete\":true,\"discard\":\"new\",\"storage\":\"file\",\"num_replicas\":1}"
+
+/// Follow changes first, then load what is there, so nothing falls in between. Creating the bucket again is harmless.
+fn State.hello(s: State) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    nats.connect(mut out, s.config.token)
+    nats.subscribe(mut out, "$$KV.components.>", "", 1)
+    nats.subscribe(mut out, "mesh.*.*", "", 2)
+    let inbox = "_INBOX.${s.id}"
+    nats.subscribe(mut out, inbox, "", 3)
+    nats.publish(mut out, "$$JS.API.STREAM.CREATE.KV_components", inbox, "", BUCKET)
+    nats.publish(mut out, "$$JS.API.DIRECT.GET.KV_components", inbox, "", "{\"multi_last\":[\"$$KV.components.>\"],\"batch\":1000}")
+    out
+}
+
+/// One connection's lifetime. Returns whether the node has left; otherwise the connection broke.
+fn State.session(mut s: State, fd: std.os.Fd, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, s.hello())?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let buf = std.bytes.Bytes.new()
+    let born = std.sys.Clock.now()
+    let next = born
+    let leaving = false
+    let heard = born
+    loop {
+        let open = true
+        while open {
+            let got: u64 = try { std.sys.Net.recv(fd, mut buf)? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => { open = false; 0 }
+                _ => ?
+            }
+            if open && got == 0 { return false }
+            loop {
+                let f = nats.parse(buf)
+                if f.kind is .Partial { break }
+                heard = std.sys.Clock.now()
+                if f.kind is .Ping { std.sys.Net.send(fd, "PONG\r\n")? }
+                if f.kind is .Err { say("NATS: ${text(buf.view_range(f.body.0, f.body.1))}") }
+                if f.kind is .Msg { s.heard(buf, f, heard) }
+                buf.consume(f.end)
+            }
+        }
+        let now = std.sys.Clock.now()
+        if !leaving && std.sys.Signals.try_recv(signals)? is .Some(_) { leaving = true }
+        if now >= next {
+            next = now + TICK_NS
+            let out = std.bytes.Bytes.new()
+            nats.publish(mut out, if leaving { "mesh.leave.${s.id}" } else { "mesh.node.${s.id}" }, "", "", "")
+            std.sys.Net.send(fd, out)?
+            // Our own heartbeats come back, so silence means the connection is dead.
+            if now - heard > NODE_TTL_NS && !leaving { return false }
+            // Meet the other nodes before choosing.
+            if now - born >= 2 * TICK_NS || leaving { s.tick(now, leaving) }
+            if leaving && s.running.len() == 0 { return true }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+fn env(name: str, fallback: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? fallback }
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Signals.Live, std.sys.SystemEnv } { join()? }
+}
+
+fn join() needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let addr = env("NATS_ADDR", "127.0.0.1:4222")
+    let config = Config { addr: addr.clone(), token: env("NATS_TOKEN", ""), wasmtime: env("WASMTIME", "wasmtime"), dir: env("MESH_DIR", ".mesh"), http: env("HTTP", "") }
+    let to = std.sys.SocketAddr.parse(addr)?
+    std.sys.Fs.make_dir_all(config.dir)?
+    let id = place.hex(std.crypto.sha256("${std.sys.Process.pid()} ${std.sys.Clock.now()} ${std.sys.Clock.wall()}"), 6)
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    let s = State { id: id, config: config, apps: Map.new(), copies: Map.new(), nodes: Map.new(), started: Map.new(), running: [] }
+    s.stay(to, signals)
+    let State { id: me, running, .. } = s
+    for r in move running {
+        let Running { child, .. } = r
+        child.abort()
+    }
+    say("${me} left")
+    std.sys.Signals.close(move signals)?
+}
+
+/// Joins, and joins again whenever the connection breaks, until asked to stop.
+fn State.stay(mut s: State, to: std.sys.SocketAddr, signals: std.sys.SignalWatcher) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
+    loop {
+        s.nodes = Map.new()
+        s.nodes.insert(s.id.clone(), std.sys.Clock.now())
+        let left = false
+        try {
+            let fd = std.sys.Net.connect(to, .None)?
+            say("${s.id} joined ${s.config.addr}")
+            left = try { s.session(fd, signals)? } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(move fd)
+        } catch { std.sys.IoError { .. } => () }
+        if left { return }
+        // Cut off, a node keeps running what it has.
+        say("${s.id} lost NATS, retrying")
+        std.sys.Clock.sleep(std.time.millis(1000))
+        if (try std.sys.Signals.try_recv(signals)).ok() is .Some(.Some(_)) { return }
+    }
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "trigger"
+    src: "."
+    entry: "trigger"
+    deps: [Dep { name: "wasi", source: .Path { path: "../../wasi" }, allow_ffi: true }, Dep { name: "nats", source: .Path { path: "../../nats" } }]
+    caps: []
+    ffi: Ffi { symbols: ["wasi:http/*", "wasi:cli/run@0.3.2#run", "cabi_realloc"] }
+}

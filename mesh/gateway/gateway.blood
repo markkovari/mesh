@@ -1,0 +1,53 @@
+/// HTTP in, NATS out: `NAME.anything` is answered by whichever node runs NAME.
+/// shortcut: method, path, status and body cross, other headers do not; bodies fit one NATS message (1 MB by default).
+namespace gateway
+
+/// The host's first label, which must be a plain name.
+fn app(host: [u8]) -> [u8] {
+    let end: u64 = 0
+    while end < host.len && host[end] != '.' && host[end] != ':' { end += 1 }
+    if nats.safe(host[0..end]) { host[0..end] } else { host[0..0] }
+}
+
+fn has_newline(text: [u8]) -> bool { text.find_byte(0, text.len, '\r') != text.len || text.find_byte(0, text.len, '\n') != text.len }
+
+fn forward(r: wasi.Request) -> wasi.Reply needs { wasi.Heap, wasi.Env, wasi.Random, wasi.Task, wasi.Tcp } {
+    let name = app(r.host)
+    if name.len == 0 || has_newline(r.path) || has_newline(r.method) { return wasi.only(400) }
+    let subject = std.bytes.Bytes.new()
+    subject.push_bytes("call.")
+    subject.push_bytes(name)
+    let headers = std.bytes.Bytes.new()
+    headers.push_bytes("Method: ")
+    headers.push_bytes(r.method)
+    headers.push_bytes("\r\nPath: ")
+    headers.push_bytes(r.path)
+    headers.push_bytes("\r\n")
+    let answer = wasi.request(subject, headers, r.body)
+    if !answer.ok { return wasi.only(502) }
+    // 503: no node runs it.
+    if nats.status(answer.headers) == 503 { return wasi.only(404) }
+    let status = nats.number(nats.header(answer.headers, "Status"))
+    if status < 200 || status > 599 { return wasi.only(502) }
+    wasi.Reply { status: status.to_u32(), body: answer.body }
+}
+
+@export("[async-lift]wasi:http/handler@0.3.2#handle")
+pub fn handle(request: u32) -> u32 needs { wasi.Heap, wasi.Env, wasi.Random, wasi.Task, wasi.Tcp, wasi.Http } {
+    wasi.respond(forward(wasi.read(request)))
+    0
+}
+
+/// Required beside a callback-ABI export; `handle` waits in place and always returns EXIT.
+@export("[callback][async-lift]wasi:http/handler@0.3.2#handle")
+pub fn handle_callback(event: u32, waitable: u32, code: u32) -> u32 { 0 }
+
+@export("cabi_realloc")
+pub fn cabi_realloc(at: u32, old: u32, align: u32, size: u32) -> u32 needs { wasi.Heap } { wasi.Heap.realloc(at, size) }
+
+test "the app is the host's first label" {
+    assert app("blood.localhost:8000").len == 5
+    assert app("blood").len == 5
+    assert app("").len == 0
+    assert app("a>b.x").len == 0
+}

@@ -1,0 +1,141 @@
+/// `wasmcloud:keyvalue` on NATS JetStream buckets. NATS_ADDR and NATS_TOKEN say where.
+namespace store
+
+extern service Buckets { fn add(rep: u32) -> u32 = "[export]wasmcloud:keyvalue/types@0.2.0#[resource-new]bucket"; }
+
+// Cases of the WIT `error` variant.
+const INVALID: u32 = 2
+const UNAVAILABLE: u32 = 5
+const OTHER: u32 = 7
+const RESULT_SIZE: u32 = 24
+
+/// `{ tag, a, b, c, .. }` where the caller reads it: `b, c` is a value or an error's message, freed by `release`.
+fn give(tag: u32, a: u32, bytes: [u8]) -> u32 needs { wasi.Heap } {
+    let r = std.bytes.Bytes.new()
+    r.push_u32_le(tag)
+    r.push_u32_le(a)
+    r.push_u32_le(wasi.lend(bytes))
+    r.push_u32_le(bytes.len.to_u32())
+    r.push_u64_le(0)
+    wasi.lend(r)
+}
+
+fn failed(error: u32, why: [u8]) -> u32 needs { wasi.Heap } { give(1, error, why) }
+
+/// `$$KV.bucket.key` behind `prefix`; empty when the key is not one NATS accepts.
+fn subject(prefix: [u8], bucket: u32, key: [u8]) -> std.bytes.Bytes needs { wasi.Heap } {
+    let out = std.bytes.Bytes.new()
+    if !nats.safe(key) { return out }
+    let size = std.bytes.Bytes.zeroed(4)
+    wasi.Heap.take(mut size.slice_mut(0, 4), bucket, 4)
+    let len = wasi.word(size, 0)
+    let name = std.bytes.Bytes.zeroed(len.to_u64())
+    wasi.Heap.take(mut name.slice_mut(0, len.to_u64()), bucket + 4, len)
+    out.push_bytes(prefix)
+    if prefix.len != 0 {
+        out.push_bytes(name)
+        out.push_bytes(".")
+    }
+    out.push_bytes("$$KV.")
+    out.push_bytes(name)
+    out.push_bytes(".")
+    out.push_bytes(key)
+    out
+}
+
+struct Entry { error: u32, found: bool, value: std.bytes.Bytes }
+
+fn fetch(bucket: u32, key: [u8]) -> Entry needs { wasi.Heap, wasi.Env, wasi.Random, wasi.Task, wasi.Tcp } {
+    let entry = Entry { error: 0, found: false, value: std.bytes.Bytes.new() }
+    let at = subject("$$JS.API.DIRECT.GET.KV_", bucket, key)
+    if at.len() == 0 {
+        entry.error = INVALID
+        return entry
+    }
+    let answer = wasi.request(at, "", "")
+    let status = nats.status(answer.headers)
+    if !answer.ok || (status != 0 && status != 404) { entry.error = UNAVAILABLE }
+    entry.found = status == 0 && nats.header(answer.headers, "KV-Operation").len == 0
+    entry.value = answer.body
+    entry
+}
+
+/// Publishes to the bucket's stream, which acknowledges with JSON.
+fn store(bucket: u32, key: [u8], headers: [u8], body: [u8]) -> u32 needs { wasi.Heap, wasi.Env, wasi.Random, wasi.Task, wasi.Tcp } {
+    let at = subject("", bucket, key)
+    if at.len() == 0 { return failed(INVALID, "") }
+    let answer = wasi.request(at, headers, body)
+    if !answer.ok || nats.status(answer.headers) != 0 { return failed(UNAVAILABLE, "") }
+    if answer.body.view_of().find(0, answer.body.len(), "\"error\"") != answer.body.len() { return failed(OTHER, answer.body) }
+    give(0, 0, "")
+}
+
+/// The bucket's representation is its name behind a length. A missing bucket shows up on first use.
+@export("wasmcloud:keyvalue/store@0.2.0#open")
+pub fn open(name: u32, len: u32) -> u32 needs { wasi.Heap, Buckets } {
+    let text = wasi.owned(name, len)
+    if !nats.safe(text) || text.view_of().find_byte(0, text.len(), '.') != text.len() { return failed(INVALID, "") }
+    let rep = std.bytes.Bytes.new()
+    rep.push_u32_le(len)
+    rep.push_bytes(text)
+    give(0, Buckets.add(wasi.lend(rep)), "")
+}
+
+@export("wasmcloud:keyvalue/types@0.2.0#[dtor]bucket")
+pub fn bucket_drop(bucket: u32) needs { wasi.Heap } { wasi.Heap.free(bucket) }
+
+@export("wasmcloud:keyvalue/types@0.2.0#[method]bucket.get")
+pub fn get(bucket: u32, key: u32, len: u32) -> u32 needs { wasi.Heap, wasi.Env, wasi.Random, wasi.Task, wasi.Tcp } {
+    let entry = fetch(bucket, wasi.owned(key, len))
+    if entry.error != 0 { return failed(entry.error, "") }
+    if entry.found { give(0, 1, entry.value) } else { give(0, 0, "") }
+}
+
+@export("wasmcloud:keyvalue/types@0.2.0#[method]bucket.exists")
+pub fn exists(bucket: u32, key: u32, len: u32) -> u32 needs { wasi.Heap, wasi.Env, wasi.Random, wasi.Task, wasi.Tcp } {
+    let entry = fetch(bucket, wasi.owned(key, len))
+    if entry.error != 0 { return failed(entry.error, "") }
+    give(0, if entry.found { 1 } else { 0 }, "")
+}
+
+@export("wasmcloud:keyvalue/types@0.2.0#[method]bucket.set")
+pub fn set(bucket: u32, key: u32, len: u32, value: u32, size: u32, options: u32, has_ttl: u32, ttl: u64, if_absent: u32) -> u32 needs { wasi.Heap, wasi.Env, wasi.Random, wasi.Task, wasi.Tcp } {
+    let name = wasi.owned(key, len)
+    let body = wasi.owned(value, size)
+    if options != 0 && (has_ttl != 0 || if_absent != 0) { return failed(OTHER, "set-options are not supported") }
+    store(bucket, name, "", body)
+}
+
+@export("wasmcloud:keyvalue/types@0.2.0#[method]bucket.delete")
+pub fn delete(bucket: u32, key: u32, len: u32) -> u32 needs { wasi.Heap, wasi.Env, wasi.Random, wasi.Task, wasi.Tcp } {
+    store(bucket, wasi.owned(key, len), "KV-Operation: DEL\r\n", "")
+}
+
+@export("wasmcloud:keyvalue/types@0.2.0#[method]bucket.list-keys")
+pub fn list_keys(bucket: u32, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) -> u32 needs { wasi.Heap } {
+    wasi.owned(b, c)
+    wasi.owned(e, f)
+    failed(OTHER, "list-keys is not supported")
+}
+
+/// Frees a result once the caller has copied it: `b, c` is a value or an error's message.
+fn release(at: u32) needs { wasi.Heap } {
+    let r = wasi.owned(at, RESULT_SIZE)
+    if wasi.word(r, 12) != 0 { wasi.Heap.free(wasi.word(r, 8)) }
+}
+
+@export("cabi_post_wasmcloud:keyvalue/store@0.2.0#open")
+pub fn open_post(at: u32) needs { wasi.Heap } { release(at) }
+@export("cabi_post_wasmcloud:keyvalue/types@0.2.0#[method]bucket.get")
+pub fn get_post(at: u32) needs { wasi.Heap } { release(at) }
+@export("cabi_post_wasmcloud:keyvalue/types@0.2.0#[method]bucket.exists")
+pub fn exists_post(at: u32) needs { wasi.Heap } { release(at) }
+@export("cabi_post_wasmcloud:keyvalue/types@0.2.0#[method]bucket.set")
+pub fn set_post(at: u32) needs { wasi.Heap } { release(at) }
+@export("cabi_post_wasmcloud:keyvalue/types@0.2.0#[method]bucket.delete")
+pub fn delete_post(at: u32) needs { wasi.Heap } { release(at) }
+@export("cabi_post_wasmcloud:keyvalue/types@0.2.0#[method]bucket.list-keys")
+pub fn list_keys_post(at: u32) needs { wasi.Heap } { release(at) }
+
+@export("cabi_realloc")
+pub fn cabi_realloc(at: u32, old: u32, align: u32, size: u32) -> u32 needs { wasi.Heap } { wasi.Heap.realloc(at, size) }

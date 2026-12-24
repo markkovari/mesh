@@ -1,0 +1,8 @@
+Package {
+    name: "store"
+    src: "."
+    entry: "store"
+    deps: [Dep { name: "wasi", source: .Path { path: "../../wasi" }, allow_ffi: true }, Dep { name: "nats", source: .Path { path: "../../nats" } }]
+    caps: []
+    ffi: Ffi { symbols: ["[export]wasmcloud:keyvalue/types@0.2.0#*", "wasmcloud:keyvalue/*", "cabi_*"] }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "node"
+    src: "."
+    entry: "node.main"
+    deps: [Dep { name: "place", source: .Path { path: "../place" } }, Dep { name: "nats", source: .Path { path: "../../nats" } }]
+    caps: [.Net, .Process, .Fs, .Env, .Clock, .Stdio]
+}

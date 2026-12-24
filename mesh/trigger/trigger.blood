@@ -1,0 +1,121 @@
+/// Calls the plugged-in `wasi:http/handler` for each NATS message on `call.$$APP`, one at a time.
+/// Exits when the connection ends; whoever started it starts it again.
+namespace trigger
+
+extern service Client {
+    fn new(headers: u32, has_contents: u32, contents: u32, trailers: u32, has_options: u32, options: u32, mut out: wasi.Pair) = "wasi:http/types@0.3.2#[static]request.new";
+    fn set_method(request: u32, tag: u32, name: [u8]) -> u32 = "wasi:http/types@0.3.2#[method]request.set-method";
+    fn set_path(request: u32, some: u32, path: [u8]) -> u32 = "wasi:http/types@0.3.2#[method]request.set-path-with-query";
+    fn contents_new() -> u64 = "wasi:http/types@0.3.2#[stream-new-0][static]request.new";
+    fn contents_write(writable: u32, from: [u8]) -> u32 = "wasi:http/types@0.3.2#[async-lower][stream-write-0][static]request.new";
+    fn contents_drop(writable: u32) = "wasi:http/types@0.3.2#[stream-drop-writable-0][static]request.new";
+    fn trailers_new() -> u64 = "wasi:http/types@0.3.2#[future-new-1][static]request.new";
+    fn trailers_write(writable: u32, value: wasi.Out) -> u32 = "wasi:http/types@0.3.2#[async-lower][future-write-1][static]request.new";
+    fn trailers_drop(writable: u32) = "wasi:http/types@0.3.2#[future-drop-writable-1][static]request.new";
+    fn sent_drop(sent: u32) = "wasi:http/types@0.3.2#[future-drop-readable-2][static]request.new";
+
+    /// Starts the call; `out` is written when it returns.
+    fn handle(request: u32, mut out: wasi.Out) -> u32 = "wasi:http/handler@0.3.2#[async-lower]handle";
+
+    fn status(response: u32) -> u32 = "wasi:http/types@0.3.2#[method]response.get-status-code";
+    fn received_new() -> u64 = "wasi:http/types@0.3.2#[future-new-0][static]response.consume-body";
+    fn received_write(writable: u32, value: wasi.Out) -> u32 = "wasi:http/types@0.3.2#[async-lower][future-write-0][static]response.consume-body";
+    fn received_drop(writable: u32) = "wasi:http/types@0.3.2#[future-drop-writable-0][static]response.consume-body";
+    fn consume(response: u32, received: u32, mut out: wasi.Pair) = "wasi:http/types@0.3.2#[static]response.consume-body";
+    fn body_read(body: u32, mut into: [u8]) -> u32 = "wasi:http/types@0.3.2#[async-lower][stream-read-1][static]response.consume-body";
+    fn body_drop(body: u32) = "wasi:http/types@0.3.2#[stream-drop-readable-1][static]response.consume-body";
+    fn body_trailers_drop(trailers: u32) = "wasi:http/types@0.3.2#[future-drop-readable-2][static]response.consume-body";
+}
+
+/// The WIT `method` case for a name; 9 carries the name itself.
+fn method_tag(name: [u8]) -> u32 {
+    for tag in 0..9 { if std.bytes.cmp(wasi.method_name(tag.to_u32()), name) is .Equal { return tag.to_u32() } }
+    9
+}
+
+/// Runs the handler once.
+fn call(method: [u8], path: [u8], body: [u8]) -> wasi.Reply needs { Client, wasi.Http, wasi.Task } {
+    let has = body.len != 0
+    let contents: u64 = 0
+    if has { contents = Client.contents_new() }
+    let trailers = Client.trailers_new()
+    let made = wasi.pair()
+    Client.new(wasi.Http.fields(), if has { 1 } else { 0 }, wasi.low(contents), wasi.low(trailers), 0, 0, mut made)
+    Client.sent_drop(made.b)
+    Client.set_method(made.a, method_tag(method), method)
+    Client.set_path(made.a, 1, path)
+    let result = wasi.out()
+    let started = Client.handle(made.a, mut result)
+    if has {
+        let at: u64 = 0
+        while at < body.len {
+            let put = wasi.settle(Client.contents_write(wasi.high(contents), body[at..body.len]), wasi.high(contents))
+            at += (put >> 4).to_u64()
+            if put & 15 != 0 { break }
+        }
+        Client.contents_drop(wasi.high(contents))
+    }
+    wasi.settle(Client.trailers_write(wasi.high(trailers), wasi.out()), wasi.high(trailers))
+    Client.trailers_drop(wasi.high(trailers))
+    wasi.finish(started)
+    if result.a & 255 != 0 { return wasi.only(502) }
+
+    let response = wasi.low(result.b)
+    let reply = wasi.only(Client.status(response))
+    let received = Client.received_new()
+    let input = wasi.pair()
+    Client.consume(response, wasi.low(received), mut input)
+    let chunk = std.bytes.Bytes.zeroed(16384)
+    loop {
+        let got = wasi.settle(Client.body_read(input.a, mut chunk.slice_mut(0, 16384)), input.a)
+        reply.body.push_bytes(chunk.view_range(0, (got >> 4).to_u64()))
+        if got & 15 != 0 { break }
+    }
+    Client.body_drop(input.a)
+    Client.body_trailers_drop(input.b)
+    wasi.settle(Client.received_write(wasi.high(received), wasi.out()), wasi.high(received))
+    Client.received_drop(wasi.high(received))
+    reply
+}
+
+/// Always ends in an error: a trigger only stops when its connection does.
+@export("wasi:cli/run@0.3.2#run")
+pub fn run() -> u32 needs { Client, wasi.Heap, wasi.Env, wasi.Task, wasi.Tcp, wasi.Http } {
+    let app = wasi.env("APP")
+    if !nats.safe(app) { return 1 }
+    let link = wasi.Link.open()
+    let subject = std.bytes.Bytes.new()
+    subject.push_bytes("call.")
+    subject.push_bytes(app)
+    let text = std.bytes.Bytes.new()
+    nats.subscribe(mut text, subject, app, 1)
+    link.send(text)
+    while link.up {
+        let f = link.next()
+        if f.kind is .Msg {
+            let headers = link.buf.view_range(f.headers.0, f.headers.1)
+            let method = nats.header(headers, "Method")
+            let path = nats.header(headers, "Path")
+            let reply = call(if method.len == 0 { "GET" } else { method }, if path.len == 0 { "/" } else { path }, link.buf.view_range(f.body.0, f.body.1))
+            if f.reply.0 != f.reply.1 {
+                let status = std.bytes.Bytes.new()
+                status.push_bytes("Status: ")
+                status.push_u64(reply.status.to_u64())
+                status.push_bytes("\r\n")
+                let answer = std.bytes.Bytes.new()
+                nats.publish(mut answer, link.buf.view_range(f.reply.0, f.reply.1), "", status, reply.body)
+                link.send(answer)
+            }
+            link.buf.consume(f.end)
+        }
+    }
+    link.close()
+    1
+}
+
+@export("cabi_realloc")
+pub fn cabi_realloc(at: u32, old: u32, align: u32, size: u32) -> u32 needs { wasi.Heap } { wasi.Heap.realloc(at, size) }
+
+test "methods map both ways" {
+    assert method_tag("GET") == 0 && method_tag("PUT") == 3 && method_tag("PATCH") == 8 && method_tag("BREW") == 9
+}

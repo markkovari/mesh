@@ -28,4 +28,14 @@ wasm-tools component new build/target/wasm32-unknown-unknown/release/kv_rust.was
 [ -d kv/ts/node_modules ] || npm install --prefix kv/ts --silent
 (cd kv/ts && npx jco componentize kv.ts --wit ../wit --world-name kv --backend quickjs -o ../../build/kv_ts.wasm)
 
+# The mesh: NAME.app.wasm = NATS trigger + app + key-value on NATS, ready for `nats kv put components NAME`.
+component kv/store store kv/store/wit kv-store
+component mesh/gateway gateway mesh/wit gateway
+component mesh/trigger trigger mesh/wit trigger
+for n in blood rust ts; do
+  wac plug "build/kv_$n.wasm" --plug build/store.wasm -o "build/kv_all_$n.wasm"
+  wac plug build/trigger.wasm --plug "build/kv_all_$n.wasm" -o "build/$n.app.wasm"
+done
+(cd mesh/node && "$root/toolchain/blood" build node.main --release -o "$root/build/mesh.new")
+mv build/mesh.new build/mesh
 echo "wasmtime run build/hello.wasm; wasmtime run build/pipeline.wasm"

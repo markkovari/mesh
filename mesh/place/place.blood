@@ -1,0 +1,46 @@
+/// Deciding which nodes run what, without a leader.
+namespace place
+
+/// Safe as a subject token, a host label and a file name.
+pub fn valid(name: [u8]) -> bool {
+    if name.len == 0 || name.len > 63 { return false }
+    for b in name { if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false } }
+    true
+}
+
+fn rank(name: str, id: str) -> [u8; 32] { std.crypto.sha256("${name}/${id}") }
+
+/// Whether `me` is among the `copies` nodes ranked highest for `name`. Every node computes the same ranking, so nobody
+/// has to decide, and a node joining or leaving moves only the components it wins or held.
+pub fn chosen(me: str, nodes: [str], name: str, copies: u64) -> bool {
+    let mine = rank(name, me)
+    let ahead: u64 = 0
+    for id in nodes { if std.bytes.cmp(rank(name, id), mine) is .Greater { ahead += 1 } }
+    ahead < copies
+}
+
+pub fn hex(bytes: [u8], n: u64) -> str {
+    let s = ""
+    std.enc.push_hex_in(mut s, bytes, n, .Lower)
+    s
+}
+
+test "placement is exact and moves only what it must" {
+    let nodes = ["n0", "n1", "n2", "n3", "n4"]
+    for i in 0..100 {
+        let app = "app${i}"
+        let count: u64 = 0
+        for id in nodes {
+            let before = chosen(id, nodes, app, 2)
+            if before { count += 1 }
+            // Without n0, everyone who had it keeps it.
+            if before && id != "n0" { assert chosen(id, nodes[1..5], app, 2) }
+        }
+        assert count == 2
+    }
+}
+
+test "names are safe in subjects, hosts and paths" {
+    assert valid("kv-blood2")
+    assert !valid("") && !valid("a.b") && !valid("../x") && !valid("A") && !valid("a>")
+}

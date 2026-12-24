@@ -1,0 +1,8 @@
+Package {
+    name: "gateway"
+    src: "."
+    entry: "gateway"
+    deps: [Dep { name: "wasi", source: .Path { path: "../../wasi" }, allow_ffi: true }, Dep { name: "nats", source: .Path { path: "../../nats" } }]
+    caps: []
+    ffi: Ffi { symbols: ["[async-lift]wasi:http/handler@0.3.2#handle", "[callback][async-lift]wasi:http/handler@0.3.2#handle", "cabi_realloc"] }
+}
