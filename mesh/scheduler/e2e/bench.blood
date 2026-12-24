@@ -128,6 +128,100 @@ fn Rig.deploy(r: Rig, names: Vec<str>, image: str, copies: u64) needs { std.sys.
     pause(1000)
 }
 
+/// An earlier result: requests per second and p99 in milliseconds.
+struct Past { op: str, size: u64, rps: f64, p99: f64 }
+
+/// Lines of `date,op,size,rps,p99`, oldest first; anything else is skipped.
+fn past(file: str) -> Vec<Past> {
+    let to: Vec<Past> = []
+    for line in std.text.split(file, "\n") {
+        let f = std.text.split(line, ",")
+        if f.len() != 5 { continue }
+        try { to.push(Past { op: f[1].clone(), size: nats.number(f[2]), rps: std.json.Cursor.new(f[3]).as_f64()?, p99: std.json.Cursor.new(f[4]).as_f64()? }) } catch { std.json.Bad { .. } => () }
+    }
+    to
+}
+
+/// The last 10 of one kind.
+fn recent(all: Vec<Past>, op: str, size: u64) -> Vec<Past> {
+    let to: Vec<Past> = []
+    for x in all { if x.op == op && x.size == size { to.push(x.clone()) } }
+    if to.len() > 10 { to.slice(to.len() - 10, to.len()) } else { to }
+}
+
+/// Machines differ from run to run, so only a clear drop counts, and only against a few earlier runs.
+const FEWEST: u64 = 3
+fn slower(now: f64, before: f64, runs: u64) -> bool { runs >= FEWEST && now < before * 0.7 }
+
+/// Many requests at once: none may fail, connections must be used again, and it may not be much slower than before.
+/// A new connection for every request works until the machine is out of ports, which may take longer than this test.
+/// The results are compared with those in the file `history` and added to it. Prints Markdown.
+fn load(mut r: Rig, history: str) -> u64 needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Broken } {
+    let t = Tally { failed: 0 }
+    r.push("blood:1", "build/kv_blood.wasm")?
+    let names = named("a", 0, 10)
+    r.deploy(names, "blood:1", 1)
+    for _ in 0..50 { let _ = answer(ask(r.at(18091), "GET", "a0.localhost", "/", ""), 2000) }
+    let before = r.closed()
+    let linux = sh("command -v ss").ok
+    let rows: Vec<Row> = []
+    for _ in 0..5 { for size in [100u64, 100_000] { for op in ["get", "put"] { cell(mut rows, "load", "10 apps", names, size, op, 32, r.web())? } } }
+    let after = r.closed()
+    let closed = if after > before { after - before } else { 0 }
+
+    let file = if history == "" { "" } else { try { text(std.sys.Fs.read(history)?) } catch { std.sys.IoError { .. } => "" } }
+    let old = past(file)
+    let date = std.text.trim(sh("date -u +%F").out)
+    let slow: Vec<str> = []
+    let failed: u64 = 0
+    let total: u64 = 0
+    say("| | requests/s | before | change | p99 ms | before |\n|---|---|---|---|---|---|")
+    for size in [100u64, 100_000] {
+        for op in ["get", "put"] {
+            let rps: Vec<f64> = []
+            let p99: Vec<f64> = []
+            for w in rows {
+                if w.size != size || w.op != op { continue }
+                rps.push(w.rps)
+                p99.push(w.p99)
+                failed += w.failed
+                total += w.total
+            }
+            let was = recent(old, op, size)
+            let old_rps: Vec<f64> = []
+            let old_p99: Vec<f64> = []
+            for x in was {
+                old_rps.push(x.rps)
+                old_p99.push(x.p99)
+            }
+            let now = median(rps)
+            let then = median(old_rps)
+            let what = "${std.text.ascii_upper_str(op)} ${size} B"
+            if was.len() == 0 { say("| ${what} | ${whole(now)} | - | - | ${hundredths(median(p99))} | - |") } else {
+                let change = if now >= then { "+${whole((now / then - 1.0) * 100.0)}%" } else { "-${whole((1.0 - now / then) * 100.0)}%" }
+                say("| ${what} | ${whole(now)} | ${whole(then)} | ${change} | ${hundredths(median(p99))} | ${hundredths(median(old_p99))} |")
+            }
+            if slower(now, then, was.len()) { slow.push(what) }
+            file = "${file}${date},${op},${size},${hundredths(now)},${hundredths(median(p99))}\n"
+        }
+    }
+    say("\n\"Before\" is the median of the last ${recent(old, "get", 100).len()} runs. ${total} requests, ${failed} failed, ${if linux { "${closed}" } else { "an unknown number of" }} connections to the hosts used up.\n")
+    if linux { t.check("closed connections can be counted", before >= 50) }
+    let good = failed == 0 && total > 1000
+    t.check("no request fails under load", good)
+    if linux { t.check("connections to the hosts are used again", closed < total / 20) }
+    t.check("not more than 30% slower than before${if slow.len() == 0 { "" } else { ": ${std.text.join(slow, ", ")}" }}", slow.len() == 0)
+    // A slower run is kept: if it stays that way, it becomes what to compare with.
+    if history != "" && good && (try std.sys.write_text(history, file)) is .Err(_) { fail Broken { why: "cannot write ${history}" } }
+    t.failed
+}
+
+/// Connections to the hosts that were closed in the last minute. Only Linux tells: macOS does not list them.
+fn Rig.closed(r: Rig) -> u64 needs { std.sys.Process } {
+    let ports = "${18091 + r.ports}|${18092 + r.ports}|${18093 + r.ports}"
+    nats.number(std.text.trim(sh("ss -Htan state time-wait | grep -cE ':(${ports})( |$)'").out))
+}
+
 fn named(prefix: str, from: u64, to: u64) -> Vec<str> {
     let all: Vec<str> = []
     for i in from..to { all.push("${prefix}${i}") }
@@ -228,4 +322,10 @@ test "numbers" {
     assert hundredths(1.005) == "1.01" || hundredths(1.005) == "1.00"
     assert hundredths(12.3) == "12.30" && median([3.0, 1.0, 2.0]) == 2.0 && median([1.0, 2.0]) == 1.5
     assert seconds(.Some(2150)) == "2.1s" && seconds(.None) == "failed"
+}
+
+test "earlier runs" {
+    let all = past("2026-12-24,get,100,200.00,3.5\n\nnonsense\n2026-12-25,get,100,100.00,4\n2026-12-25,put,100,9.5,1.25\n")
+    assert all.len() == 3 && recent(all, "get", 100).len() == 2 && recent(all, "get", 5).len() == 0 && all[2].p99 == 1.25
+    assert slower(69.0, 100.0, 3) && !slower(71.0, 100.0, 3) && !slower(1.0, 100.0, 2)
 }

@@ -101,7 +101,7 @@ fn Rig.up(mut r: Rig) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails
     let registry = "e2e-registry-${r.ports}"
     must("test -x build/scheduler && mkdir ${r.work}/routes && sed s/4222/${14270 + r.ports}/g mesh/scheduler/host.yaml >${r.work}/host.yaml && printf %s ${password("host")} >${r.work}/host.password")?
     // Whatever way this program ends, nothing it started stays behind.
-    must("(while kill -0 ${std.sys.Process.pid()}; do sleep 1; done; [ ! -f ${r.work}/pids ] || kill -9 $(cat ${r.work}/pids); docker rm -f ${registry}) >/dev/null 2>&1 </dev/null &")?
+    must("(while kill -0 ${std.sys.Process.pid()}; do sleep 1; done; [ -f ${r.work}/done ] || { kill -9 $(cat ${r.work}/pids); docker rm -f ${registry}; }) >/dev/null 2>&1 </dev/null &")?
     must("docker run -d --rm --name ${registry} -p ${r.registry()}:5000 registry:2")?
     let logins = ""
     for user in ["deployer", "scheduler", "host", "operator", "apps"] { logins = "${logins}${std.text.ascii_upper_str(user)}_PASSWORD=${password(user)} " }
@@ -117,7 +117,8 @@ fn Rig.up(mut r: Rig) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails
 
 fn Rig.down(mut r: Rig) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     for name in ["host3", "host2", "host1", "scheduler", "traefik", "nats"] { if r.pids.contains(name) { r.end(name, 15) } }
-    sh("docker rm -f e2e-registry-${r.ports}")
+    // Then the janitor stays away: the next run may use the same ports already.
+    if sh("docker rm -f e2e-registry-${r.ports}").ok { sh("touch ${r.work}/done") }
     say("logs in ${r.work}")
 }
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs what CI needs on x86-64 Linux into ~/tools and ~/.blood/bin: tools.sh build | test. Each file is pinned by its SHA-256.
+# Installs what CI needs on x86-64 Linux into ~/tools and ~/.blood/bin: tools.sh build | test | load. Each file is pinned by its SHA-256.
 set -eu
 to=$HOME/tools; mkdir -p "$to" "$HOME/.blood/bin"; tmp=$(mktemp -d); cd "$tmp"
 get() { # sha256 url
@@ -24,6 +24,10 @@ test)
   unzip -qjo nats-0.2.3-linux-amd64.zip '*/nats' -d "$to"
   get 6b59bc85f92ad82a81390323042b20b6a3c09f8d8ded50c13da1c535d76f12b9 wasmCloud/wasmCloud/releases/download/v2.14.0/wash-x86_64-unknown-linux-gnu
   install wash-* "$to/wash"
+  ;;
+load)
+  get 5a5ecf23529ccf93135bc7e5b0c1cd5126ecf5f2672e22eed1556a0ab74abb87 grafana/k6/releases/download/v2.4.0/k6-v2.4.0-linux-amd64.tar.gz
+  tar xzf k6-*.tar.gz --strip-components=1 -C "$to"
   ;;
 esac
 rm -r "$tmp"
