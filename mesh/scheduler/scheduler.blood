@@ -25,13 +25,24 @@ const RETRY_NS: u64 = 10_000_000_000
 const PENDING: u64 = 32
 /// The most ids a host accepts in one status request.
 const BATCH: u64 = 128
+/// Messages asked for at a time when a bucket is loaded.
+const PAGE: u64 = 1000
 
 struct Config { addr: str, token: str, domain: str, routes: str }
 /// `known` once it has said what it runs: nothing is started there before that.
 struct Host { url: str, seen: u64, known: bool, labels: Map<str, str> }
 
+/// A change to `apps` that waits for the load to finish.
+struct Held { body: std.bytes.Bytes, removed: bool }
+
 struct State {
     id: str,
+    /// Buckets not fully loaded yet. Nothing is started or stopped until they are.
+    loading: Map<str, bool>,
+    /// When the last part of a load arrived.
+    loaded: u64,
+    /// The newest change to each key of `apps` so far, while that loads: what it replaced must not count.
+    held: Map<str, Held>,
     config: Config,
     apps: Map<str, App>,
     /// Apps whose file was refused.
@@ -365,7 +376,32 @@ fn State.stored(mut s: State, key: [u8], body: [u8], removed: bool) needs { std.
     if why != "" { s.refuse(name, why) } else { if App.read(name, s.config.domain, body) is .Some(app) { s.apps.insert(name, app) } }
 }
 
-fn State.heard(mut s: State, buf: [u8], f: nats.Frame, now: u64) needs { std.sys.Stdio } fails { std.json.Bad } {
+/// Asks for the next part of a bucket. This goes through all messages in order, because NATS refuses to look up the
+/// last one of each key for more than 1024 keys.
+fn State.page(s: State, mut out: std.bytes.Bytes, name: str, from: u64) {
+    nats.publish(mut out, "$$JS.API.DIRECT.GET.KV_${name}", "_INBOX.${s.id}.load.${name}", "", "{\"seq\":${from},\"next_by_subj\":\"$$KV.${name}.>\",\"batch\":${PAGE}}")
+}
+
+/// The end of a part: asks for the next one, or takes in what was held back.
+fn State.paged(mut s: State, mut out: std.bytes.Bytes, name: str, headers: [u8]) needs { std.sys.Stdio } {
+    let status = nats.status(headers)
+    // 404: nothing there, or nothing more. After anything else the session gives up, as the load stands still.
+    if status != 204 && status != 404 {
+        say("cannot load ${name}: NATS answered ${status}")
+        return
+    }
+    if status == 204 && nats.number(nats.header(headers, "Nats-Num-Pending")) != 0 {
+        s.page(mut out, name, nats.number(nats.header(headers, "Nats-Last-Sequence")) + 1)
+        return
+    }
+    let _ = s.loading.remove(name)
+    if name != "apps" { return }
+    let keys: Vec<str> = []
+    for key in s.held.keys_view() { keys.push(key.clone()) }
+    for key in keys { if s.held.remove(key) is .Some(h) { s.stored(key, h.body.view_of(), h.removed) } }
+}
+
+fn State.heard(mut s: State, mut out: std.bytes.Bytes, buf: [u8], f: nats.Frame, now: u64) needs { std.sys.Stdio } fails { std.json.Bad } {
     let headers = buf[f.headers.0..f.headers.1]
     let body = buf[f.body.0..f.body.1]
     // An answer to the initial load names the original subject in a header.
@@ -376,7 +412,26 @@ fn State.heard(mut s: State, buf: [u8], f: nats.Frame, now: u64) needs { std.sys
     let placements = "$$KV.placements."
     let status = "_INBOX.${s.id}.status."
     let start = "_INBOX.${s.id}.start."
-    if nats.starts(subject, 0, apps) { s.stored(after(subject, apps), body, removed) }
+    // By the inbox, as the header also comes with "nobody listens there".
+    let inbox = buf[f.subject.0..f.subject.1]
+    let created = "_INBOX.${s.id}.created."
+    let load = "_INBOX.${s.id}.load."
+    if nats.starts(inbox, 0, created) { s.page(mut out, text(after(inbox, created)), 1) }
+    if nats.starts(inbox, 0, load) {
+        s.loaded = now
+        if nats.status(headers) != 0 {
+            s.paged(mut out, text(after(inbox, load)), headers)
+            return
+        }
+    }
+    if nats.starts(subject, 0, apps) {
+        let key = after(subject, apps)
+        if s.loading.contains("apps") {
+            let copy = std.bytes.Bytes.new()
+            copy.push_bytes(body)
+            s.held.insert(text(key), Held { body: move copy, removed: removed })
+        } else { s.stored(key, body, removed) }
+    }
     if nats.starts(subject, 0, placements) {
         let key = text(after(subject, placements))
         if removed { let _ = s.placed.remove(key) } else { s.placed.insert(key, text(body)) }
@@ -403,7 +458,7 @@ fn bucket(name: str) -> str {
 }
 
 /// Follow changes first, then load what is there, so nothing falls in between. Creating a bucket again is harmless.
-fn State.hello(s: State) -> std.bytes.Bytes {
+fn State.hello(mut s: State) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     nats.connect(mut out, s.config.token)
     nats.subscribe(mut out, "$$KV.apps.>", "", 1)
@@ -411,9 +466,8 @@ fn State.hello(s: State) -> std.bytes.Bytes {
     nats.subscribe(mut out, "runtime.operator.heartbeat.>", "", 3)
     nats.subscribe(mut out, "_INBOX.${s.id}.>", "", 4)
     for name in ["apps", "placements"] {
-        nats.publish(mut out, "$$JS.API.STREAM.CREATE.KV_${name}", "_INBOX.${s.id}.load", "", bucket(name))
-        // shortcut: 1000 keys per bucket, page through them when there are more.
-        nats.publish(mut out, "$$JS.API.DIRECT.GET.KV_${name}", "_INBOX.${s.id}.load", "", "{\"multi_last\":[\"$$KV.${name}.>\"],\"batch\":1000}")
+        nats.publish(mut out, "$$JS.API.STREAM.CREATE.KV_${name}", "_INBOX.${s.id}.created.${name}", "", bucket(name))
+        s.loading.insert(name.clone(), true)
     }
     out
 }
@@ -425,6 +479,7 @@ fn State.session(mut s: State, fd: std.os.Fd, signals: std.sys.SignalWatcher) ->
     let buf = std.bytes.Bytes.new()
     let born = std.sys.Clock.now()
     let next = born
+    s.loaded = born
     let heard = born
     loop {
         let open = true
@@ -440,8 +495,10 @@ fn State.session(mut s: State, fd: std.os.Fd, signals: std.sys.SignalWatcher) ->
                 heard = std.sys.Clock.now()
                 if f.kind is .Ping { std.sys.Net.send(fd, "PONG\r\n")? }
                 if f.kind is .Err { say("NATS: ${text(buf.view_range(f.body.0, f.body.1))}") }
-                if f.kind is .Msg { try { s.heard(buf, f, heard)? } catch { std.json.Bad { .. } => say("unreadable: ${text(buf.view_range(f.subject.0, f.subject.1))}") } }
+                let reply = std.bytes.Bytes.new()
+                if f.kind is .Msg { try { s.heard(mut reply, buf, f, heard)? } catch { std.json.Bad { .. } => say("unreadable: ${text(buf.view_range(f.subject.0, f.subject.1))}") } }
                 buf.consume(f.end)
+                if reply.len() != 0 { std.sys.Net.send(fd, reply)? }
             }
         }
         let now = std.sys.Clock.now()
@@ -450,7 +507,12 @@ fn State.session(mut s: State, fd: std.os.Fd, signals: std.sys.SignalWatcher) ->
             next = now + TICK_NS
             let out = std.bytes.Bytes.new()
             // Learn what is wanted and what runs before changing anything.
-            if now - born >= 3 * TICK_NS { s.tick(mut out, now) } else { s.ask(mut out) }
+            let loading = s.loading.len() != 0
+            if loading && now - s.loaded > HOST_TTL_NS {
+                say("loading stands still")
+                return false
+            }
+            if !loading && now - s.loaded >= 3 * TICK_NS { s.tick(mut out, now) } else { s.ask(mut out) }
             out.push_bytes("PING\r\n")
             std.sys.Net.send(fd, out)?
             if now - heard > HOST_TTL_NS { return false }
@@ -503,7 +565,7 @@ fn serve() needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.
     let done = false
     while !done {
         // Everything is learned again after a gap: changes may have been missed.
-        let s = State { id: id.clone(), config: config.clone(), apps: Map.new(), refused: Map.new(), copies: Map.new(), plan: Map.new(), short: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), steady: Map.new(), routes: routes.clone() }
+        let s = State { id: id.clone(), loading: Map.new(), loaded: 0, held: Map.new(), config: config.clone(), apps: Map.new(), refused: Map.new(), copies: Map.new(), plan: Map.new(), short: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), steady: Map.new(), routes: routes.clone() }
         try {
             let fd = std.sys.Net.connect(to, .None)?
             say("scheduler ${id} joined ${config.addr}")
@@ -528,7 +590,7 @@ fn named(id: str) -> Map<str, str> {
 
 fn sample(copies: u64) -> State {
     let config = Config { addr: "", token: "", domain: "test", routes: "" }
-    let s = State { id: "me", config: config, apps: Map.new(), refused: Map.new(), copies: Map.new(), plan: Map.new(), short: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), steady: Map.new(), routes: "" }
+    let s = State { id: "me", loading: Map.new(), loaded: 0, held: Map.new(), config: config, apps: Map.new(), refused: Map.new(), copies: Map.new(), plan: Map.new(), short: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), steady: Map.new(), routes: "" }
     s.add("app", "1", copies)
     for id in ["h1", "h2", "h3"] { s.hosts.insert(id.clone(), Host { url: "http://${id}:80", seen: 0, known: true, labels: named(id) }) }
     s
@@ -668,5 +730,43 @@ test "an app cannot take a running app's host name" {
         let out = std.bytes.Bytes.new()
         s.tick(mut out, 0)
         assert !s.apps.contains("aaa") && s.apps.contains("app")
+    }
+}
+
+fn State.told(mut s: State, mut out: std.bytes.Bytes, subject: str, headers: str, body: str) needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let all = "NATS/1.0${headers}\r\n\r\n"
+    buf.push_bytes("HMSG ${subject} 1 ${all.len()} ${all.len() + body.len()}\r\n${all}${body}\r\n")
+    try { s.heard(mut out, buf, nats.parse(buf), 0)? } catch { std.json.Bad { .. } => assert false }
+}
+
+test "a bucket is loaded in parts, and only the newest file of an app counts" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let s = sample(1)
+        s.apps = Map.new()
+        let _ = s.hello()
+        let out = std.bytes.Bytes.new()
+        let load = "_INBOX.me.load.apps"
+        s.told(mut out, "_INBOX.me.created.apps", "", "{}")
+        assert count(out, "\"seq\":1,") == 1
+        s.told(mut out, load, "\r\nNats-Subject: $$KV.apps.app", "{\"image\":\"1\"}")
+        s.told(mut out, load, " 204 EOB\r\nNats-Num-Pending: 2\r\nNats-Last-Sequence: 1000", "")
+        assert count(out, "\"seq\":1001,") == 1
+        assert s.loading.contains("apps") && !s.apps.contains("app")
+        // Deleted since, and another one added while loading.
+        s.told(mut out, load, "\r\nNats-Subject: $$KV.apps.app\r\nKV-Operation: DEL", "")
+        s.told(mut out, "$$KV.apps.new", "", "{\"image\":\"1\"}")
+        s.told(mut out, load, " 204 EOB\r\nNats-Num-Pending: 0\r\nNats-Last-Sequence: 1002", "")
+        assert !s.apps.contains("app") && s.apps.contains("new")
+        assert !s.loading.contains("apps") && s.loading.contains("placements")
+        // An error is not an empty bucket.
+        s.told(mut out, "_INBOX.me.load.placements", " 413 Too Many Results", "")
+        assert s.loading.contains("placements")
+        s.told(mut out, "_INBOX.me.load.placements", " 404 Message Not Found", "")
+        assert s.loading.len() == 0
+        // A dead host's missing answer is not part of a load, though it has the same header.
+        s.loaded = 7
+        s.told(mut out, "_INBOX.me.status.h1", " 503\r\nNats-Subject: runtime.host.h1.workload.status.batch", "")
+        assert s.loaded == 7
     }
 }

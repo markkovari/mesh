@@ -106,6 +106,18 @@ try:
     steadily("a selector that fits no host stops nothing", lambda: code("placed") == 400 and where("placed") == ["2"])
     check("which is logged", "only 0 hosts will do" in (bench.work / "scheduler.log").read_text())
 
+    # NATS looks up at most 1024 keys at once, so a restarted scheduler has to load these in parts.
+    idle = [f"idle{i}" for i in range(1500)]
+    put([(name, app("blood:1", copies=0)) for name in idle])
+    put([("last", app("blood:1"))])
+    soon("an app starts next to 1500 idle ones", lambda: code("last") == 400)
+    before = sorted(bench.placements())
+    restart_scheduler()
+    steadily("restarting the scheduler then stops nothing", lambda: code("probe", "/env") == 200 and code("last") == 400 and sorted(bench.placements()) == before, 12)
+    put([("last", app("blood:1", copies=2))])
+    soon("and it still takes changes", lambda: len(routed().get("last", [])) == 2)
+
+    put([(name, None) for name in idle + ["last"]])
     put([("other", None), ("aaa", None), ("probe", None), ("placed", None)])
     soon("removed apps are gone", lambda: not bench.placements() and not routed(), 20)
 finally:
