@@ -5,3 +5,5 @@ target/
 .blood/
 node_modules/
 /kv/deploy/kubeconfig
+/blood.new/
+/toolchain.new/

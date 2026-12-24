@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds demo/, pipeline/, kv/ and mesh/ into build/ with the patched Blood in toolchain/.
+# Builds demo/, pipeline/, kv/ and mesh/ into build/ with the patched Blood in toolchain/, which setup.sh makes.
 # Needs: wasm-ld (`brew install lld`, or BLOOD_WASM_LD), a clang with the wasm backend, wasm-tools, wac, npm,
 # cargo with the wasm32-wasip2 and wasm32-unknown-unknown targets.
 set -eu
