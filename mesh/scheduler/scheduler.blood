@@ -1,0 +1,597 @@
+/// Runs the apps wanted in NATS on whichever wasmCloud hosts (`wash host`) have joined NATS.
+///
+///   nats kv put apps NAME < NAME.json      deploy or update; the file is described in app.blood
+///   nats kv del apps NAME                  remove
+///   nats kv put apps NAME.copies 2         copies for now, for an autoscaler: kept within the file's min and max
+///   scheduler check NAME.json ..           whether files would be accepted, for CI
+///
+/// NATS_ADDR (127.0.0.1:4222), NATS_TOKEN, DOMAIN (localhost), and ROUTES: a file that Traefik watches
+/// (`--providers.file.directory=DIR --providers.providersThrottleDuration=100ms`; it must follow within 3 seconds).
+/// Any number may run: they all compute the same placement, and a host refuses to start the same workload twice.
+/// Use a digest, or a new tag, for each version: an app only changes when its file does.
+/// A file that is refused changes nothing: the last good version keeps running.
+namespace scheduler
+
+const TICK_NS: u64 = 1_000_000_000
+/// A host that has not answered for this long is gone. It is asked every tick.
+const HOST_TTL_NS: u64 = 5_000_000_000
+/// Ticks an app must run everywhere it should before copies elsewhere, or of another version, are stopped.
+const HANDOVER: u32 = 3
+/// How long after a start the same workload is started again if it is not there.
+const RETRY_NS: u64 = 10_000_000_000
+/// Starts a host may owe this scheduler an answer to. A host drops what exceeds 64 without a word, so two schedulers fit.
+const PENDING: u64 = 32
+/// The most ids a host accepts in one status request.
+const BATCH: u64 = 128
+
+struct Config { addr: str, token: str, domain: str, routes: str }
+/// `known` once it has said what it runs: nothing is started there before that.
+struct Host { url: str, seen: u64, known: bool }
+
+struct State {
+    id: str,
+    config: Config,
+    apps: Map<str, App>,
+    /// Apps whose file was refused.
+    refused: Map<str, bool>,
+    copies: Map<str, u64>,
+    hosts: Map<str, Host>,
+    /// `HOST.WORKLOAD` for everything ever started and not yet confirmed gone, kept in NATS so that a scheduler started
+    /// later still knows what to stop. The value is the app's file, to fall back on when a newer one is refused.
+    placed: Map<str, str>,
+    /// `HOST.WORKLOAD` to whether it runs, as the host last said; absent when it said there is no such workload.
+    states: Map<str, bool>,
+    started: Map<str, u64>,
+    /// `HOST.WORKLOAD` for starts not answered yet.
+    pending: Map<str, u64>,
+    /// For how many ticks an app has been running everywhere it should.
+    steady: Map<str, u32>,
+    routes: str,
+}
+
+fn app_of(workload: [u8]) -> str { if workload.len > 13 { text(workload[0..workload.len - 13]) } else { "" } }
+
+/// The parts of a `HOST.WORKLOAD` key.
+fn host_of(key: [u8]) -> str { text(key[0..key.find_byte(0, key.len, '.')]) }
+fn id_of(key: [u8]) -> str {
+    let dot = key.find_byte(0, key.len, '.')
+    if dot == key.len { "" } else { text(key[dot + 1..key.len]) }
+}
+
+fn text(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+fn after(subject: [u8], prefix: str) -> [u8] { subject[prefix.len()..subject.len] }
+
+/// The hosts that should run `name`.
+fn State.targets(s: State, name: str) -> Vec<str> {
+    let to: Vec<str> = []
+    let .Some(app) = s.apps.get_view(name) else { return to }
+    let wish = s.copies.lookup(name) ?? 1
+    let copies = if wish < app.min { app.min } else { if wish > app.max { app.max } else { wish } }
+    for host in s.hosts.keys_view() { if place.chosen(host, s.hosts.keys_view(), name, copies) { to.push(host.clone()) } }
+    to
+}
+
+fn State.runs(s: State, host: str, id: str) -> bool { s.states.lookup("${host}.${id}") ?? false }
+
+fn State.wanted(s: State, name: str) -> str { if s.apps.get_view(name) is .Some(app) { app.id.clone() } else { "" } }
+
+/// The version in memory stays; a scheduler that has none looks for the one that was started.
+fn State.refuse(mut s: State, name: str, why: str) needs { std.sys.Stdio } {
+    say("${name} refused: ${why}")
+    s.refused.insert(name.clone(), true)
+}
+
+fn State.fall_back(mut s: State) needs { std.sys.Stdio } {
+    let taken: Set<str> = Set.new()
+    for name in s.apps.keys_view() { if s.apps.get_view(name) is .Some(app) && app.host != "" { let _ = taken.insert(app.host.clone()) } }
+    let back: Vec<App> = []
+    for name in s.refused.keys_view() {
+        if s.apps.contains(name) { continue }
+        for key in s.placed.keys_view() {
+            if app_of(id_of(key)) != name { continue }
+            if App.read(name, s.config.domain, s.placed.lookup(key) ?? "") is .Some(app) && app.id == id_of(key) && !taken.contains(app.host) {
+                back.push(app)
+                break
+            }
+        }
+    }
+    for app in back {
+        say("keeping ${app.id}")
+        s.apps.insert(app_of(app.id), app.clone())
+    }
+}
+
+/// Refuses apps that claim another's host name. The one already started with it wins, then the first by name.
+fn State.settle_hosts(mut s: State) needs { std.sys.Stdio } {
+    let started: Set<str> = Set.new()
+    for key in s.placed.keys_view() { let _ = started.insert(id_of(key)) }
+    let owners: Map<str, str> = Map.new()
+    let losers: Vec<str> = []
+    for name in s.apps.keys_view() {
+        let .Some(app) = s.apps.get_view(name) else { continue }
+        if app.host == "" { continue }
+        if owners.lookup(app.host) is .Some(other) {
+            let mine = started.contains(app.id)
+            let theirs = started.contains(s.wanted(other))
+            let first = std.bytes.cmp(name, other) is .Less
+            if if mine == theirs { first } else { mine } {
+                losers.push(other)
+                owners.insert(app.host.clone(), name.clone())
+            } else { losers.push(name.clone()) }
+        } else { owners.insert(app.host.clone(), name.clone()) }
+    }
+    for name in losers {
+        s.refuse(name, "another app has its host name")
+        let _ = s.apps.remove(name)
+    }
+}
+
+/// Asks every host what it runs, then starts and stops what the last answers call for.
+fn State.tick(mut s: State, mut out: std.bytes.Bytes, now: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let gone: Vec<str> = []
+    for host in s.hosts.keys_view() { if s.hosts.get_view(host) is .Some(h) && now - h.seen > HOST_TTL_NS { gone.push(host.clone()) } }
+    for host in gone { s.lose(host) }
+
+    s.settle_hosts()
+    s.fall_back()
+    // Forget starts whose answer got lost.
+    let lost: Vec<str> = []
+    for key in s.pending.keys_view() { if now - (s.pending.lookup(key) ?? 0) >= RETRY_NS { lost.push(key.clone()) } }
+    for key in lost { let _ = s.pending.remove(key) }
+    let owed: Map<str, u64> = Map.new()
+    for key in s.pending.keys_view() { owed.insert(host_of(key), (owed.lookup(host_of(key)) ?? 0) + 1) }
+
+    let names: Vec<str> = []
+    for name in s.apps.keys_view() { names.push(name.clone()) }
+    for key in s.placed.keys_view() {
+        let name = app_of(id_of(key))
+        if !names.contains(name) { names.push(name) }
+    }
+
+    for name in names {
+        // Refused with nothing to fall back on: leave alone whatever runs.
+        if s.refused.contains(name) && !s.apps.contains(name) {
+            s.steady.insert(name.clone(), 0)
+            continue
+        }
+        let targets = s.targets(name)
+        let id = s.wanted(name)
+        let running = true
+        for host in targets { if !s.runs(host, id) { running = false } }
+        s.steady.insert(name.clone(), if running { (s.steady.lookup(name) ?? 0) + 1 } else { 0 })
+        for host in targets {
+            let key = "${host}.${id}"
+            // Same workload, newer limits: keep the file to fall back on up to date.
+            if s.placed.lookup(key) is .Some(file) && s.apps.get_view(name) is .Some(app) && file != app.source { nats.publish(mut out, "$$KV.placements.${key}", "", "", app.source) }
+            let resting = s.started.lookup(key) is .Some(at) && now - at < RETRY_NS
+            let known = s.hosts.get_view(host) is .Some(h) && h.known
+            let owes = owed.lookup(host) ?? 0
+            if !known || s.states.contains(key) || resting || owes >= PENDING { continue }
+            owed.insert(host.clone(), owes + 1)
+            s.pending.insert(key.clone(), now)
+            s.started.insert(key.clone(), now)
+            // Written first: nothing may run that no scheduler knows of.
+            let .Some(app) = s.apps.get_view(name) else { continue }
+            nats.publish(mut out, "$$KV.placements.${key}", "", "", app.source)
+            nats.publish(mut out, "runtime.host.${host}.workload.start", "_INBOX.${s.id}.start.${host}", "", "{\"workloadId\":\"${id}\",\"workload\":${app.body}}")
+            say("start ${id} on ${host}")
+        }
+    }
+
+    let stale: Vec<str> = []
+    for key in s.placed.keys_view() {
+        let host = host_of(key)
+        let id = id_of(key)
+        let name = app_of(id)
+        let wanted = id == s.wanted(name) && s.targets(name).contains(host)
+        if s.hosts.contains(host) && !wanted && (s.steady.lookup(name) ?? 0) > HANDOVER { stale.push(key.clone()) }
+    }
+    for key in stale {
+        if s.states.contains(key) {
+            nats.publish(mut out, "runtime.host.${host_of(key)}.workload.stop", "_INBOX.${s.id}.stop", "", "{\"workloadId\":\"${id_of(key)}\"}")
+            say("stop ${id_of(key)} on ${host_of(key)}")
+        } else { nats.publish(mut out, "$$KV.placements.${key}", "", "KV-Operation: DEL\r\n", "") }
+    }
+
+    s.ask(mut out)
+    s.publish_routes(names)
+}
+
+fn State.lose(mut s: State, host: str) needs { std.sys.Stdio } {
+    say("host ${host} is gone")
+    let _ = s.hosts.remove(host)
+    let old: Vec<str> = []
+    for key in s.states.keys_view() { if nats.starts(key, 0, "${host}.") { old.push(key.clone()) } }
+    for key in old { let _ = s.states.remove(key) }
+}
+
+/// Status requests; the answer also shows that the host is alive.
+fn State.ask(s: State, mut out: std.bytes.Bytes) {
+    for host in s.hosts.keys_view() {
+        let ids: Vec<str> = []
+        for key in s.placed.keys_view() { if nats.starts(key, 0, "${host}.") { ids.push(id_of(key)) } }
+        if ids.len() == 0 { ids.push("none") }
+        let at: u64 = 0
+        while at < ids.len() {
+            let end = if at + BATCH < ids.len() { at + BATCH } else { ids.len() }
+            nats.publish(mut out, "runtime.host.${host}.workload.status.batch", "_INBOX.${s.id}.status.${host}", "", "{\"workloadIds\":${std.json.encode(ids.slice(at, end))}}")
+            at = end
+        }
+    }
+    // Hosts with placements that have not been heard yet, as after a restart of this scheduler.
+    let asked: Vec<str> = []
+    for key in s.placed.keys_view() {
+        let host = host_of(key)
+        if s.hosts.contains(host) || asked.contains(host) { continue }
+        nats.publish(mut out, "runtime.host.${host}.heartbeat", "_INBOX.${s.id}.heartbeat", "", "{}")
+        asked.push(host)
+    }
+}
+
+/// Traefik's file format, as JSON, which is also YAML. Replaced in one step, and only when it changed.
+fn State.publish_routes(mut s: State, names: [str]) needs { std.sys.Fs, std.sys.Stdio } {
+    if s.config.routes.len() == 0 { return }
+    let routers: Vec<str> = []
+    let services: Vec<str> = []
+    for name in names {
+        let .Some(app) = s.apps.get_view(name) else { continue }
+        if app.host == "" { continue }
+        let id = app.id.clone()
+        let settled = (s.steady.lookup(name) ?? 0) > 0
+        let urls: Vec<str> = []
+        for host in s.hosts.keys_view() {
+            let Option.Some(h) = s.hosts.get_view(host) else { continue }
+            // Until the wanted copies all run, any copy serves; after that only they do, so the others drain before they stop.
+            let any = false
+            for key in s.placed.keys_view() {
+                if nats.starts(key, 0, "${host}.") {
+                    let old = id_of(key)
+                    if app_of(old) == name && s.runs(host, old) { any = true }
+                }
+            }
+            if if settled { s.targets(name).contains(host) && s.runs(host, id) } else { any } { urls.push("{\"url\":${std.json.encode(h.url)}}") }
+        }
+        if urls.len() == 0 { continue }
+        routers.push("\"${name}\":{\"rule\":\"Host(`${app.host}`)\",\"service\":\"${name}\",\"middlewares\":[\"again\"]}")
+        services.push("\"${name}\":{\"loadBalancer\":{\"servers\":[${std.text.join(urls, ",")}]}}")
+    }
+    let all = if routers.len() == 0 { "{}\n" } else {
+        "{\"http\":{\"middlewares\":{\"again\":{\"retry\":{\"attempts\":3}}},\"routers\":{${std.text.join(routers, ",")}},\"services\":{${std.text.join(services, ",")}}}}\n"
+    }
+    if all == s.routes { return }
+    let next = "${s.config.routes}.${s.id}"
+    try {
+        std.sys.write_text(next, all)?
+        std.sys.Fs.rename(next, s.config.routes)?
+        s.routes = all
+    } catch { std.sys.IoError { .. } => say("cannot write ${s.config.routes}") }
+}
+
+/// A host introducing itself.
+fn State.joined(mut s: State, body: [u8], now: u64) needs { std.sys.Stdio } fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let id = c.field("id")?.as_str()?
+    let port = c.u64_or("httpPort", 0)?
+    if !place.valid(id) || port == 0 { return }
+    let known = s.hosts.get_view(id) is .Some(h) && h.known
+    if !s.hosts.contains(id) { say("host ${id} joined") }
+    s.hosts.insert(id, Host { url: "http://${c.field("hostname")?.as_str()?}:${port}", seen: now, known: known })
+}
+
+fn State.status(mut s: State, host: str, body: [u8], now: u64) fails { std.json.Bad } {
+    let Option.Some(h) = s.hosts.get_cloned(host) else { return }
+    s.hosts.insert(host.clone(), Host { url: h.url, seen: now, known: true })
+    let list = std.json.Cursor.new(body).field("workloads")?
+    while list.next_elem()? is .Some(w) {
+        let key = "${host}.${w.field("workloadId")?.as_str()?}"
+        let state = w.field("workloadState")?.as_str()?
+        if state == "WORKLOAD_STATE_NOT_FOUND" { let _ = s.states.remove(key) } else {
+            // It arrived, so if it goes away it may be started again at once.
+            let _ = s.started.remove(key)
+            let _ = s.pending.remove(key)
+            s.states.insert(key, state == "WORKLOAD_STATE_RUNNING")
+        }
+    }
+}
+
+/// A change to `apps`.
+fn State.stored(mut s: State, key: [u8], body: [u8], removed: bool) needs { std.sys.Stdio } {
+    let dot = key.find_byte(0, key.len, '.')
+    // 13 characters are left for the version.
+    if !place.valid(key[0..dot]) || dot > 50 { return }
+    let name = text(key[0..dot])
+    if dot != key.len {
+        if text(key[dot..key.len]) != ".copies" { return }
+        // Only digits count, so that a typo does not stop an app.
+        let digits = body.len != 0
+        for b in body { if b < '0' || b > '9' { digits = false } }
+        if removed || !digits { let _ = s.copies.remove(name) } else { s.copies.insert(name, nats.number(body)) }
+        return
+    }
+    let _ = s.refused.remove(name)
+    if removed {
+        let _ = s.apps.remove(name)
+        return
+    }
+    let why = App.problem(name, s.config.domain, body)
+    if why != "" { s.refuse(name, why) } else { if App.read(name, s.config.domain, body) is .Some(app) { s.apps.insert(name, app) } }
+}
+
+fn State.heard(mut s: State, buf: [u8], f: nats.Frame, now: u64) needs { std.sys.Stdio } fails { std.json.Bad } {
+    let headers = buf[f.headers.0..f.headers.1]
+    let body = buf[f.body.0..f.body.1]
+    // An answer to the initial load names the original subject in a header.
+    let original = nats.header(headers, "Nats-Subject")
+    let subject = if original.len == 0 { buf[f.subject.0..f.subject.1] } else { original }
+    let removed = nats.header(headers, "KV-Operation").len != 0
+    let apps = "$$KV.apps."
+    let placements = "$$KV.placements."
+    let status = "_INBOX.${s.id}.status."
+    let start = "_INBOX.${s.id}.start."
+    if nats.starts(subject, 0, apps) { s.stored(after(subject, apps), body, removed) }
+    if nats.starts(subject, 0, placements) {
+        let key = text(after(subject, placements))
+        if removed { let _ = s.placed.remove(key) } else { s.placed.insert(key, text(body)) }
+    }
+    // A status line instead of a body means that nobody listens there.
+    if nats.status(headers) != 0 && original.len == 0 { return }
+    if nats.starts(subject, 0, "runtime.operator.heartbeat.") || nats.starts(subject, 0, "_INBOX.${s.id}.heartbeat") { s.joined(body, now)? }
+    if nats.starts(subject, 0, status) { s.status(text(after(subject, status)), body, now)? }
+    if nats.starts(subject, 0, start) {
+        let w = std.json.Cursor.new(body).field("workloadStatus")?
+        let why = (w.opt_str("message")?) ?? ""
+        // Another scheduler was first.
+        let taken = why.contains("already exists")
+        let state = w.field("workloadState")?.as_str()?
+        let key = "${text(after(subject, start))}.${w.field("workloadId")?.as_str()?}"
+        let _ = s.pending.remove(key)
+        if state == "WORKLOAD_STATE_RUNNING" { s.states.insert(key, true) }
+        if !taken && state == "WORKLOAD_STATE_ERROR" { say("${text(after(subject, start))}: ${w.field("workloadId")?.as_str()?}: ${why}") }
+    }
+}
+
+fn bucket(name: str) -> str {
+    "{\"name\":\"KV_${name}\",\"subjects\":[\"$$KV.${name}.>\"],\"max_msgs_per_subject\":1,\"allow_direct\":true,\"allow_rollup_hdrs\":true,\"deny_delete\":true,\"discard\":\"new\",\"storage\":\"file\",\"num_replicas\":1}"
+}
+
+/// Follow changes first, then load what is there, so nothing falls in between. Creating a bucket again is harmless.
+fn State.hello(s: State) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    nats.connect(mut out, s.config.token)
+    nats.subscribe(mut out, "$$KV.apps.>", "", 1)
+    nats.subscribe(mut out, "$$KV.placements.>", "", 2)
+    nats.subscribe(mut out, "runtime.operator.heartbeat.>", "", 3)
+    nats.subscribe(mut out, "_INBOX.${s.id}.>", "", 4)
+    for name in ["apps", "placements"] {
+        nats.publish(mut out, "$$JS.API.STREAM.CREATE.KV_${name}", "_INBOX.${s.id}.load", "", bucket(name))
+        // shortcut: 1000 keys per bucket, page through them when there are more.
+        nats.publish(mut out, "$$JS.API.DIRECT.GET.KV_${name}", "_INBOX.${s.id}.load", "", "{\"multi_last\":[\"$$KV.${name}.>\"],\"batch\":1000}")
+    }
+    out
+}
+
+/// One connection's lifetime; returns whether to stop for good.
+fn State.session(mut s: State, fd: std.os.Fd, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, s.hello())?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let buf = std.bytes.Bytes.new()
+    let born = std.sys.Clock.now()
+    let next = born
+    let heard = born
+    loop {
+        let open = true
+        while open {
+            let got: u64 = try { std.sys.Net.recv(fd, mut buf)? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => { open = false; 0 }
+                _ => ?
+            }
+            if open && got == 0 { return false }
+            loop {
+                let f = nats.parse(buf)
+                if f.kind is .Partial { break }
+                heard = std.sys.Clock.now()
+                if f.kind is .Ping { std.sys.Net.send(fd, "PONG\r\n")? }
+                if f.kind is .Err { say("NATS: ${text(buf.view_range(f.body.0, f.body.1))}") }
+                if f.kind is .Msg { try { s.heard(buf, f, heard)? } catch { std.json.Bad { .. } => say("unreadable: ${text(buf.view_range(f.subject.0, f.subject.1))}") } }
+                buf.consume(f.end)
+            }
+        }
+        let now = std.sys.Clock.now()
+        if std.sys.Signals.try_recv(signals)? is .Some(_) { return true }
+        if now >= next {
+            next = now + TICK_NS
+            let out = std.bytes.Bytes.new()
+            // Learn what is wanted and what runs before changing anything.
+            if now - born >= 3 * TICK_NS { s.tick(mut out, now) } else { s.ask(mut out) }
+            out.push_bytes("PING\r\n")
+            std.sys.Net.send(fd, out)?
+            if now - heard > HOST_TTL_NS { return false }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+fn env(name: str, fallback: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? fallback }
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Signals.Live, std.sys.SystemEnv } {
+        let args = std.os.args()
+        if args.len() > 1 && args[0] == "check" { return check(args.slice(1, args.len()))? }
+        if args.len() > 0 {
+            say("usage: scheduler, or scheduler check NAME.json ..")
+            return 2
+        }
+        serve()?
+    }
+    0
+}
+
+/// `apps/blood.json` to `blood`.
+fn base(file: [u8]) -> str {
+    let from: u64 = 0
+    for i in 0..file.len { if file[i] == '/' { from = i + 1 } }
+    text(file[from..file.find_byte(from, file.len, '.')])
+}
+
+/// Checks files named after their apps.
+fn check(files: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let bad: u8 = 0
+    for file in files {
+        let name = base(file)
+        let why = if !place.valid(name) || name.len() > 50 { "the file must be named after the app: up to 50 of a-z, 0-9 and -" } else { App.problem(name, env("DOMAIN", "localhost"), std.sys.Fs.read(file)?) }
+        say("${file}: ${if why == "" { "ok" } else { why }}")
+        if why != "" { bad = 1 }
+    }
+    bad
+}
+
+/// Connects, and connects again whenever that breaks, until asked to stop. Apps keep running and routed meanwhile.
+fn serve() needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let config = Config { addr: env("NATS_ADDR", "127.0.0.1:4222"), token: env("NATS_TOKEN", ""), domain: env("DOMAIN", "localhost"), routes: env("ROUTES", "") }
+    let to = std.sys.SocketAddr.parse(config.addr)?
+    let id = place.hex(std.crypto.sha256("${std.sys.Process.pid()} ${std.sys.Clock.now()} ${std.sys.Clock.wall()}"), 6)
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    let routes = ""
+    let done = false
+    while !done {
+        // Everything is learned again after a gap: changes may have been missed.
+        let s = State { id: id.clone(), config: config.clone(), apps: Map.new(), refused: Map.new(), copies: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), steady: Map.new(), routes: routes.clone() }
+        try {
+            let fd = std.sys.Net.connect(to, .None)?
+            say("scheduler ${id} joined ${config.addr}")
+            done = try { s.session(fd, signals)? } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(move fd)
+        } catch { std.sys.IoError { .. } => () }
+        routes = s.routes
+        if !done {
+            say("lost NATS, retrying")
+            std.sys.Clock.sleep(std.time.millis(1000))
+            if (try std.sys.Signals.try_recv(signals)).ok() is .Some(.Some(_)) { done = true }
+        }
+    }
+    std.sys.Signals.close(move signals)?
+}
+
+fn sample(copies: u64) -> State {
+    let config = Config { addr: "", token: "", domain: "test", routes: "" }
+    let s = State { id: "me", config: config, apps: Map.new(), refused: Map.new(), copies: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), steady: Map.new(), routes: "" }
+    s.add("app", "1", copies)
+    for id in ["h1", "h2", "h3"] { s.hosts.insert(id.clone(), Host { url: "http://${id}:80", seen: 0, known: true }) }
+    s
+}
+
+fn State.add(mut s: State, name: str, tag: str, copies: u64) { if App.read(name, "test", "{\"image\":\"${tag}\",\"copies\":${copies}}") is .Some(app) { s.apps.insert(name.clone(), app) } }
+
+fn count(bytes: std.bytes.Bytes, what: str) -> u64 {
+    let n: u64 = 0
+    let at = bytes.view_of().find(0, bytes.len(), what)
+    while at < bytes.len() {
+        n += 1
+        at = bytes.view_of().find(at + 1, bytes.len(), what)
+    }
+    n
+}
+
+test "an update starts the new version, and stops the old one only once the new one runs" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let s = sample(3)
+        let new = s.wanted("app")
+        s.add("app", "0", 3)
+        let old = s.wanted("app")
+        s.add("app", "1", 3)
+        for id in ["h1", "h2", "h3"] {
+            s.placed.insert("${id}.${old}", "")
+            s.states.insert("${id}.${old}", true)
+        }
+        let out = std.bytes.Bytes.new()
+        for i in 0..10 { s.tick(mut out, i) }
+        assert count(out, ".workload.start ") == 3
+        assert count(out, ".workload.stop ") == 0
+        for id in ["h1", "h2", "h3"] { s.states.insert("${id}.${new}", true) }
+        for i in 10..13 { s.tick(mut out, i) }
+        assert count(out, ".workload.stop ") == 0
+        s.tick(mut out, 13)
+        assert count(out, ".workload.stop ") == 3
+    }
+}
+
+test "zero copies stops an app, and an unheard host gets nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let s = sample(0)
+        let key = "h1.${s.wanted("app")}"
+        s.placed.insert(key.clone(), "")
+        s.states.insert(key, true)
+        let out = std.bytes.Bytes.new()
+        for i in 0..4 { s.tick(mut out, i) }
+        assert count(out, ".workload.stop ") == 1 && count(out, ".workload.start ") == 0
+
+        let t = sample(3)
+        t.hosts.insert("h2", Host { url: "", seen: 0, known: false })
+        let more = std.bytes.Bytes.new()
+        t.tick(mut more, 0)
+        assert count(more, ".workload.start ") == 2
+        // Not started twice while the first start is under way, but at once after it ran and went away.
+        t.tick(mut more, 1)
+        assert count(more, ".workload.start ") == 2
+        for state in ["RUNNING", "NOT_FOUND"] {
+            try { t.status("h1", "{\"workloads\":[{\"workloadId\":\"${t.wanted("app")}\",\"workloadState\":\"WORKLOAD_STATE_${state}\"}]}", 1)? } catch { std.json.Bad { .. } => assert false }
+        }
+        t.tick(mut more, 2)
+        assert count(more, ".workload.start ") == 3
+    }
+}
+
+test "a host is never owed more starts than it queues" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let s = sample(3)
+        for i in 0..100 { s.add("many${i}", "1", 3) }
+        let out = std.bytes.Bytes.new()
+        for i in 0..5 { s.tick(mut out, i) }
+        assert count(out, ".workload.start ") == 3 * PENDING
+    }
+}
+
+test "a refused file keeps the last good version, also for a scheduler that never saw it" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let s = sample(3)
+        let good = s.wanted("app")
+        for id in ["h1", "h2", "h3"] {
+            s.placed.insert("${id}.${good}", "{\"image\":\"1\",\"copies\":3}")
+            s.states.insert("${id}.${good}", true)
+        }
+        s.apps = Map.new()
+        s.stored("app", "{\"imag\":\"2\"}", false)
+        let out = std.bytes.Bytes.new()
+        for i in 0..8 { s.tick(mut out, i) }
+        assert s.wanted("app") == good
+        assert count(out, ".workload.stop ") == 0 && count(out, ".workload.start ") == 0
+    }
+}
+
+test "changed limits reach the file to fall back on" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let s = sample(1)
+        let key = "h1.${s.wanted("app")}"
+        s.placed.insert(key.clone(), "{\"image\":\"1\"}")
+        s.states.insert(key.clone(), true)
+        s.stored("app", "{\"image\":\"1\",\"copies\":{\"min\":1,\"max\":2}}", false)
+        let out = std.bytes.Bytes.new()
+        s.tick(mut out, 0)
+        assert count(out, "$$KV.placements.${key} ") == 1 && count(out, ".workload.start ") == 0
+        // A refused file keeps those limits.
+        s.stored("app", "{}", false)
+        assert s.apps.get_view("app") is .Some(app) && app.max == 2
+    }
+}
+
+test "an app cannot take a running app's host name" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let s = sample(1)
+        s.placed.insert("h1.${s.wanted("app")}", "")
+        s.stored("aaa", "{\"image\":\"x\",\"host\":\"app.test\"}", false)
+        let out = std.bytes.Bytes.new()
+        s.tick(mut out, 0)
+        assert !s.apps.contains("aaa") && s.apps.contains("app")
+    }
+}

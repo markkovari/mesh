@@ -1,0 +1,9 @@
+# What each wasmCloud host needs for the key-value store: wash host --user-config host.yaml ...
+# The plugin ignores NATS logins (wasmCloud 2.14), so protect that NATS at the network level.
+host:
+  plugins:
+    - id: wasmcloud-keyvalue-multiplexed
+      config: { backend: nats, url: "nats://127.0.0.1:4222" }
+      allowedHosts: ["127.0.0.1:4222"]
+      # Only for a NATS on the same machine; also needs --allow-host-loopback.
+      allowedHostLoopbackPorts: ["4222"]

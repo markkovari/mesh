@@ -1,1 +1,1 @@
-Workspace { members: ["nats", "wasi", "kv/blood", "kv/store", "demo", "pipeline/upper", "pipeline/app", "mesh/gateway", "mesh/trigger", "mesh/node", "mesh/place"] }
+Workspace { members: ["nats", "wasi", "kv/blood", "kv/store", "demo", "pipeline/upper", "pipeline/app", "mesh/gateway", "mesh/trigger", "mesh/node", "mesh/place", "mesh/scheduler"] }

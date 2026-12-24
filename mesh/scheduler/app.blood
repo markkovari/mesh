@@ -1,0 +1,142 @@
+/// The file that describes one app. Field names follow wasmCloud's own manifests where those have one.
+///
+///   {
+///     "image": "registry/kv/blood@sha256:..",       required; anything else is optional
+///     "copies": 2,                                   or { "min": 0, "max": 5 }; default 1
+///     "host": "blood.example.com",                   default NAME.DOMAIN
+///     "interfaces": ["http", "keyvalue"],            default ["http"]
+///     "environment": { "GREETING": "hello" },        not for secrets: it is stored as it is
+///     "allowedHosts": ["https://api.example.com"]    default none: the app can reach nothing
+///   }
+///
+/// Anything unknown is refused, so that a typo cannot drop a restriction unnoticed.
+namespace scheduler
+
+pub struct App {
+    pub image: str,
+    pub min: u64,
+    pub max: u64,
+    /// Empty when the app takes no HTTP.
+    pub host: str,
+    /// The workload as a host takes it.
+    pub body: str,
+    /// `NAME-` and 12 hex digits of `body`: a change of only the copies restarts nothing.
+    pub id: str,
+    /// The file itself.
+    pub source: str,
+}
+
+pub struct Wrong { pub why: str }
+
+/// Lowercase letters, digits, dots and dashes: also safe inside a proxy rule.
+fn hostname(host: [u8]) -> bool {
+    if host.len == 0 || host.len > 253 { return false }
+    for b in host { if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.') { return false } }
+    true
+}
+
+fn strings(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let to: Vec<str> = []
+    let list = c
+    while list.next_elem()? is .Some(x) { to.push(x.as_str()?) }
+    to
+}
+
+pub fn App.parse(name: str, domain: str, file: [u8]) -> App fails { Wrong, std.json.Bad } {
+    let image = ""
+    let min: u64 = 1
+    let max: u64 = 1
+    let host = "${name}.${domain}"
+    let interfaces: Vec<str> = ["http"]
+    let environment: Vec<str> = []
+    let allowed: Vec<str> = []
+    // The cursor reads only what it is asked for; this refuses a file that is broken anywhere, or goes on after its end.
+    let _ = std.json.decode_bytes<std.json.Value>(file)?
+    let c = std.json.Cursor.new(file)
+    if c.kind()? != .Object { fail Wrong { why: "not a JSON object" } }
+    while c.next_field()? is .Some(f) {
+        let v = f.value
+        match f.key_str()? {
+            "image" => { image = v.as_str()? }
+            "copies" => {
+                if v.kind()? == .Object {
+                    let limits = v
+                    let seen: u64 = 0
+                    while limits.next_field()? is .Some(l) {
+                        if l.key_eq("min") { min = l.value.as_u64()? } else {
+                            if l.key_eq("max") { max = l.value.as_u64()? } else { fail Wrong { why: "copies takes min and max, not ${l.key_str()?}" } }
+                        }
+                        seen += 1
+                    }
+                    if seen != 2 { fail Wrong { why: "copies needs both min and max" } }
+                } else {
+                    min = v.as_u64()?
+                    max = min
+                }
+            }
+            "host" => { host = v.as_str()? }
+            "interfaces" => { interfaces = strings(v)? }
+            "environment" => {
+                let vars = v
+                while vars.next_field()? is .Some(e) { environment.push("${std.json.encode(e.key_str()?)}:${std.json.encode(e.value.as_str()?)}") }
+            }
+            "allowedHosts" => { allowed = strings(v)? }
+            other => { fail Wrong { why: "unknown field ${other}" } }
+        }
+    }
+    if image.len() == 0 { fail Wrong { why: "image is missing" } }
+    if min > max { fail Wrong { why: "copies: min is more than max" } }
+    if !hostname(host) { fail Wrong { why: "host ${host} is not a plain lowercase host name" } }
+    let http = false
+    let links: Vec<str> = []
+    for i in interfaces {
+        match i.clone() {
+            "http" => {
+                http = true
+                links.push("{\"namespace\":\"wasi\",\"package\":\"http\",\"interfaces\":[\"handler\"],\"config\":{\"host\":\"${host}\"}}")
+            }
+            "keyvalue" => { links.push("{\"namespace\":\"wasmcloud\",\"package\":\"keyvalue\",\"version\":\"0.2.0\",\"interfaces\":[\"store\"],\"config\":{\"backend\":\"nats\"}}") }
+            other => { fail Wrong { why: "unknown interface ${other}" } }
+        }
+    }
+    let resources = "{\"environment\":{${std.text.join(environment, ",")}},\"allowedHosts\":${std.json.encode(allowed)}}"
+    let body = "{\"namespace\":\"default\",\"name\":\"${name}\",\"witWorld\":{\"components\":[{\"name\":\"${name}\",\"image\":${std.json.encode(image)},\"localResources\":${resources}}],\"hostInterfaces\":[${std.text.join(links, ",")}]}}"
+    let id = "${name}-${place.hex(std.crypto.sha256(body), 6)}"
+    App { image: image, min: min, max: max, host: if http { host } else { "" }, body: body, id: id, source: text(file) }
+}
+
+/// Why a file is refused, or nothing.
+pub fn App.problem(name: str, domain: str, file: [u8]) -> str {
+    try {
+        App.parse(name, domain, file)?
+        ""
+    } catch {
+        Wrong { why } => why
+        std.json.Bad { .. } => "not valid JSON, or a value of the wrong type"
+    }
+}
+
+pub fn App.read(name: str, domain: str, file: [u8]) -> Option<App> {
+    try { .Some(App.parse(name, domain, file)?) } catch {
+        Wrong { .. } => .None
+        std.json.Bad { .. } => .None
+    }
+}
+
+test "a full file, and the smallest one" {
+    let .Some(full) = App.read("a", "test", "{\"image\":\"i\",\"copies\":{\"min\":0,\"max\":5},\"host\":\"x.test\",\"interfaces\":[\"http\",\"keyvalue\"],\"environment\":{\"K\":\"v\\\"\"},\"allowedHosts\":[\"https://b\"]}") else { assert false; return }
+    assert full.min == 0 && full.max == 5 && full.host == "x.test"
+    assert full.body.contains("\"environment\":{\"K\":\"v\\\"\"},\"allowedHosts\":[\"https://b\"]")
+    let .Some(small) = App.read("a", "test", "{\"image\":\"i\"}") else { assert false; return }
+    assert small.min == 1 && small.max == 1 && small.host == "a.test"
+    assert small.body.contains("\"allowedHosts\":[]") && !small.body.contains("keyvalue")
+    let .Some(more) = App.read("a", "test", "{\"image\":\"i\",\"copies\":3}") else { assert false; return }
+    assert more.id == small.id && full.id != small.id
+}
+
+test "what is not understood is refused" {
+    for file in ["", "i:1", "[]", "{}", "{\"image\":1}", "{\"image\":\"i\",\"allowedHost\":[]}", "{\"image\":\"i\",\"copies\":{\"min\":2,\"max\":1}}", "{\"image\":\"i\",\"copies\":{\"max\":1}}",
+        "{\"image\":\"i\",\"copies\":-1}", "{\"image\":\"i\",\"host\":\"a`) || Host(`b\"}", "{\"image\":\"i\",\"interfaces\":[\"filesystem\"]}", "{\"image\":\"i\",\"environment\":{\"K\":1}}", "{\"image\":\"i\"} x"] {
+        assert App.problem("a", "test", file) != ""
+    }
+}
