@@ -21,7 +21,7 @@ TypeScript.
 
 ## Build
 
-Needs macOS on Apple silicon (Linux is untested for building), `git`, [`blood`](https://github.com/anomalyco/blood),
+Needs macOS on Apple silicon or x86-64 Linux (see [ci.yml](.github/workflows/ci.yml)), `git`, [`blood`](https://github.com/anomalyco/blood),
 LLVM 22, `wasm-ld`, `wasm-tools`, `wac`, `npm`, and `cargo` with the targets `wasm32-wasip2` and `wasm32-unknown-unknown`.
 
 ```sh
@@ -115,9 +115,10 @@ Start the scheduler with `TRUST=PUBLIC_KEY` and deploy `shop.signed` instead. Si
 ## Tests
 
 ```sh
-python3 mesh/scheduler/test.py                    # with real hosts; needs what "Try it" needs
-PORTS=100 python3 mesh/scheduler/test.py sleep    # sleeping apps; can run at the same time
-python3 mesh/scheduler/bench.py apps out.csv      # benchmarks; also needs k6
+build/e2e                      # with real hosts; needs what "Try it" needs
+build/e2e places trust         # only these parts; PORTS=100 lets another run go on at the same time
+build/e2e scheduler            # benchmarks
+build/e2e apps out.csv         # also needs k6
 ```
 
 ## What is where

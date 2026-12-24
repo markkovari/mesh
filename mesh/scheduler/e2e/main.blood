@@ -1,0 +1,64 @@
+/// End-to-end tests and benchmarks of the scheduler, with real hosts. Run from the top of the repository:
+///
+///   build/e2e PART ..                  tests: files, places, trust, many, sleeps, blind, restarts; all without a PART
+///   build/e2e scheduler [N ..]         how the scheduler copes with N apps
+///   build/e2e apps OUT.csv             requests through the whole setup
+///
+/// Needs ./build.sh to have run, and nats-server, nats, docker (for a registry), wash and traefik (or WASH, TRAEFIK), and
+/// for `apps` k6.
+/// PORTS is added to every port, to run several at once.
+namespace e2e
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Random.Live } {
+        let args = std.os.args()
+        let parts: Vec<str> = ["files", "places", "trust", "many", "sleeps", "blind", "restarts"]
+        let jobs: Vec<str> = []
+        if args.len() == 0 { jobs = parts.clone() } else { if args[0] == "scheduler" || (args[0] == "apps" && args.len() == 2) { jobs.push(args[0].clone()) } else {
+            for a in args {
+                if !parts.contains(a) {
+                    say("usage: e2e [PART ..] | scheduler [N ..] | apps OUT.csv; parts: ${std.text.join(parts, " ")}")
+                    return 2
+                }
+                jobs.push(a.clone())
+            }
+        } }
+        let failed: u64 = 0
+        for job in jobs {
+            try {
+                let r = Rig { work: std.text.trim(must("mktemp -d")?), ports: nats.number(std.sys.Env.var("PORTS") ?? "0"), wash: std.sys.Env.var("WASH") ?? "wash", traefik: std.sys.Env.var("TRAEFIK") ?? "traefik", pids: Map.new() }
+                let went = try run(mut r, job, args)
+                r.down()
+                failed += went?
+            } catch { Broken { why } => {
+                say("broken: ${why}")
+                failed += 1
+            } }
+        }
+        if failed == 0 { 0 } else { 1 }
+    }
+}
+
+/// Returns how many checks failed.
+fn run(mut r: Rig, job: str, args: Vec<str>) -> u64 needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Broken } {
+    r.up()?
+    match job.clone() {
+        "files" => files(mut r)?
+        "places" => places(mut r)?
+        "trust" => trust(mut r)?
+        "many" => many(mut r)?
+        "sleeps" => sleeps(mut r)?
+        "blind" => blind(mut r)?
+        "restarts" => restarts(mut r)?
+        "scheduler" => {
+            let counts: Vec<u64> = []
+            for a in args.slice(1, args.len()) { counts.push(nats.number(a)) }
+            bench_scheduler(mut r, if counts.len() == 0 { [10, 100, 300, 900] } else { counts })?
+            0
+        }
+        _ => {
+            bench_apps(mut r, args[1])?
+            0
+        }
+    }
+}

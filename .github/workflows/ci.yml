@@ -1,0 +1,75 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Only what the end-to-end tests wait for.
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - run: ./build.sh tests
+      # A tar keeps the programs executable.
+      - run: tar czf build.tar.gz build/scheduler build/e2e build/probe.wasm build/kv_blood.wasm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build
+          path: build.tar.gz
+          retention-days: 7
+
+  rest:
+    name: unit tests and other components
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - name: Unit tests
+        env:
+          BLOOD_TOOLCHAIN: local
+        run: |
+          export BLOOD_STD_STORE="$PWD/toolchain/std-store"
+          ./toolchain/blood test mesh/scheduler/scheduler.blood mesh/scheduler/app.blood mesh/scheduler/sign.blood mesh/scheduler/wake.blood \
+            mesh/place/place.blood nats/nats.blood mesh/scheduler/e2e/rig.blood mesh/scheduler/e2e/bench.blood
+      - run: ./build.sh rest
+
+  e2e:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [files, places, trust, many, sleeps, blind, restarts]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build
+      - run: tar xzf build.tar.gz
+      - run: .github/tools.sh test
+      - name: End-to-end tests with real hosts
+        run: |
+          mkdir -p "$RUNNER_TEMP/e2e"
+          TMPDIR="$RUNNER_TEMP/e2e" build/e2e ${{ matrix.part }}
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-${{ matrix.part }}
+          path: ${{ runner.temp }}/e2e/**/*.log
+          retention-days: 7

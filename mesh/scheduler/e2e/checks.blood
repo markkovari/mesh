@@ -1,0 +1,324 @@
+namespace e2e
+
+struct Tally { failed: u64 }
+
+fn Tally.check(mut t: Tally, what: str, ok: bool) needs { std.sys.Stdio } {
+    if !ok { t.failed += 1 }
+    say("${if ok { "ok  " } else { "FAIL" }} ${what}")
+}
+
+/// It becomes true.
+fn Tally.soon(mut t: Tally, what: str, limit_s: u64, holds: || -> bool from { holds }) needs { std.sys.Clock, std.sys.Stdio } {
+    let ok = until(what, limit_s * 1000, holds) is .Some(_)
+    t.check(what, ok)
+}
+
+/// It stays true.
+fn Tally.steadily(mut t: Tally, what: str, seconds: u64, holds: || -> bool from { holds }) needs { std.sys.Clock, std.sys.Stdio } {
+    let end = std.sys.Clock.now() + seconds * 1000 * MS
+    let ok = true
+    while ok && std.sys.Clock.now() < end {
+        ok = holds()
+        pause(100)
+    }
+    t.check(what, ok)
+}
+
+/// `HOST.WORKLOAD` for each copy of an app. A workload is the app's name, a dash and 12 characters.
+fn Rig.ids(r: Rig, name: str) -> Vec<str> needs { std.sys.Process } {
+    let to: Vec<str> = []
+    for key in r.placements() {
+        if app_of(key) == name { to.push(key.clone()) }
+    }
+    to
+}
+
+/// The numbers of the hosts an app is routed to, in order.
+fn Rig.where_is(r: Rig, name: str) -> str needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    for url in r.homes(name) { all.push(last(url)) }
+    all.sort()
+    std.text.join(all, "")
+}
+fn last(url: [u8]) -> str { text(url[url.len - 1..url.len]) }
+fn app_of(key: [u8]) -> str {
+    let from = key.find_byte(0, key.len, '.') + 1
+    if from + 13 < key.len { text(key[from..key.len - 13]) } else { "" }
+}
+
+fn Rig.restart_scheduler(mut r: Rig, more: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Broken } {
+    r.end("scheduler", 9)
+    r.scheduler(more)?
+}
+
+/// Whether NATS refuses to take this message from this user.
+fn Rig.denied(r: Rig, user: str, subject: str, reply: str, body: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    nats.publish(mut out, subject, reply, "", body)
+    r.tell(user, out).contains("Permissions Violation")
+}
+
+fn Rig.probe(r: Rig, greeting: str, more: str) -> str {
+    r.app("probe:1", "'interfaces':['http'],'environment':{'GREETING':'${greeting}','TARGET':'${r.registry()}'}${if more == "" { "" } else { "," }}${more}")
+}
+
+/// Signs a file for `name`, or nothing when that is refused.
+fn Rig.signed(r: Rig, key: str, name: str, file: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let path = "${r.work}/${name}.json"
+    let _ = try std.sys.write_text(path, file)
+    sh("build/scheduler sign ${key} ${path}").out
+}
+
+fn same(a: std.bytes.Bytes, b: [u8]) -> bool { std.bytes.cmp(a.view_of(), b) is .Equal }
+
+/// Good files, bad files, and what happens to an app in between.
+fn files(mut r: Rig) -> u64 needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Broken } {
+    let t = Tally { failed: 0 }
+    r.push("probe:1", "build/probe.wasm")?
+
+    r.set("probe", r.probe("hi \\'you\\'", ""))
+    t.soon("an app starts", 15) { r.code("probe", "/env") == 200 }
+    t.check("its environment arrives", r.text("probe", "/env") == "hi \"you\"")
+    t.check("it can reach nothing by default", r.code("probe", "/fetch") == 502)
+    r.set("probe", r.probe("hi", "'allowedHosts':['http://${r.registry()}']"))
+    t.soon("allowedHosts opens what it names", 15) {
+        let code = r.code("probe", "/fetch")
+        code != 0 && code != 404 && code != 502
+    }
+    r.set("probe", r.probe("hi", "'allowedHosts':['http://127.0.0.1:1']"))
+    t.soon("and only that", 15) { r.code("probe", "/fetch") == 502 }
+
+    t.soon("older versions stop", 15) { r.ids("probe").len() == 1 }
+    let before = r.ids("probe")
+    r.set("probe", r.probe("hi", "'allowedHosts':['http://127.0.0.1:1'],'copies':{'min':1,'max':2}"))
+    t.steadily("changing the limits restarts nothing", 7) { r.ids("probe") == before && r.code("probe", "/env") == 200 }
+    r.set("probe.copies", "9")
+    t.soon("the copy count stays within them", 15) { r.homes("probe").len() == 2 }
+    t.steadily("even later", 3) { r.homes("probe").len() == 2 && r.ids("probe").len() == 2 }
+    before = r.ids("probe")
+
+    r.set("probe", std.text.replace(r.probe("new", ""), "\"interfaces\"", "\"interface\""))
+    t.steadily("a refused file changes nothing", 7) { r.code("probe", "/env") == 200 && r.ids("probe") == before }
+    r.restart_scheduler("")?
+    t.steadily("not even after the scheduler restarts", 10) { r.code("probe", "/env") == 200 && r.ids("probe") == before }
+    let routed = r.homes("probe")
+    if routed.len() == 0 { fail Broken { why: "probe is not routed" } }
+    let lost = routed[0].clone()
+    r.end("host${last(lost)}", 9)
+    t.soon("and the good version still moves off a dead host", 20) {
+        let now = r.homes("probe")
+        now.len() != 0 && !now.contains(lost) && r.code("probe", "/env") == 200
+    }
+    r.host(nats.number(last(lost)))?
+    r.set("probe", r.probe("fixed", ""))
+    t.soon("a corrected file is taken", 15) {
+        let all = true
+        for _ in 0..20 { if all && r.text("probe", "/env") != "fixed" { all = false } }
+        all
+    }
+    t.failed
+}
+
+/// Host names, and which hosts an app runs on.
+fn places(mut r: Rig) -> u64 needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Broken } {
+    let t = Tally { failed: 0 }
+    r.push("probe:1", "build/probe.wasm")?
+    r.push("blood:1", "build/kv_blood.wasm")?
+    r.set("probe", r.probe("fixed", ""))
+    t.soon("an app to test with starts", 15) { r.code("probe", "/env") == 200 }
+    r.set("aaa", r.app("blood:1", "'host':'probe.localhost'"))
+    t.steadily("another app cannot take its host name", 7) { r.text("probe", "/env") == "fixed" && r.ids("aaa").len() == 0 }
+    r.set("other", r.app("blood:1", "'host':'shop.localhost'"))
+    t.soon("an app can have its own", 15) { r.code("shop", "/") == 400 }
+    r.set("other", r.app("blood:1", "'host':'shop.localhost','interfaces':['http']"))
+    t.soon("a host refuses an app that uses an interface it does not list", 15) { r.log().contains("matching implementation was not found") }
+    t.steadily("and the version before it keeps serving", 5) { r.code("shop", "/") == 400 }
+
+    let placed = "'copies':2,'hostSelector':{'environment':'test'},'prefer':"
+    r.set("placed", r.app("blood:1", "${placed}[{'hostgroup':'group3'},{'hostgroup':'group1'}]"))
+    t.soon("copies go to the preferred hosts", 15) { r.where_is("placed") == "13" }
+    let third = ""
+    for id in r.ids("placed") { if id.starts_with("host3") { third = id.clone() } }
+    r.set("placed", r.app("blood:1", "${placed}[{'hostgroup':'group3'},{'host':'host2'}]"))
+    t.soon("and move when the preference does", 15) { r.where_is("placed") == "23" && r.ids("placed").len() == 2 }
+    t.check("without restarting what may stay", third != "" && r.ids("placed").contains(third))
+    r.end("host3", 9)
+    t.soon("a preference gives way when its host dies", 20) { r.where_is("placed") == "12" }
+    r.host(3)?
+    t.soon("and holds again when it is back", 30) { r.where_is("placed") == "23" }
+    r.set("placed", r.app("blood:1", "'copies':2,'hostSelector':{'hostgroup':'group2'}"))
+    t.soon("a selector is a hard rule, even below the minimum", 15) { r.where_is("placed") == "2" && r.ids("placed").len() == 1 }
+    r.set("placed", r.app("blood:1", "'copies':2,'hostSelector':{'hostgroup':'nowhere'}"))
+    t.steadily("a selector that fits no host stops nothing", 7) { r.code("placed", "/") == 400 && r.where_is("placed") == "2" }
+    t.check("which is logged", r.log().contains("only 0 hosts will do"))
+
+    // Longer than Traefik's check takes, shorter than the scheduler's: only the proxy can know.
+    r.set("pair", r.app("blood:1", "'copies':2,'hostSelector':{'environment':'test'}"))
+    t.soon("an app runs twice", 15) { r.homes("pair").len() == 2 && r.code("pair", "/") == 400 }
+    let pair = r.homes("pair")
+    if pair.len() == 0 { fail Broken { why: "pair is not routed" } }
+    let frozen = "host${last(pair[0])}"
+    must("kill -STOP ${r.pids.lookup(frozen) ?? 0}")?
+    pause(2500)
+    let all = true
+    for _ in 0..20 { if r.code("pair", "/") != 400 { all = false } }
+    t.check("a frozen host gets no more requests", all && r.homes("pair").len() == 2)
+    must("kill -CONT ${r.pids.lookup(frozen) ?? 0}")?
+    t.failed
+}
+
+/// Who may do what, and signatures.
+fn trust(mut r: Rig) -> u64 needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Broken } {
+    let t = Tally { failed: 0 }
+    r.push("probe:1", "build/probe.wasm")?
+    r.push("blood:1", "build/kv_blood.wasm")?
+    r.set("probe", r.probe("fixed", ""))
+    t.soon("an app to test with starts", 15) { r.code("probe", "/env") == 200 }
+    let start = "runtime.host.host1.workload.start"
+    t.check("a deployer cannot command a host", r.denied("deployer", start, "", "{}"))
+    t.check("nor have JetStream send a stored file to one", r.denied("deployer", "$$JS.API.DIRECT.GET.KV_apps", start, "{\"last_by_subj\":\"$$KV.apps.probe\"}") && r.denied("deployer", "$$JS.API.CONSUMER.CREATE.KV_apps", "", "{}"))
+    t.check("nor write where the scheduler keeps its records", r.denied("deployer", "$$KV.placements.host1.x", "", "{}"))
+    t.check("a host can only answer", r.denied("host", "$$KV.apps.x", "", "{}") && r.denied("host", start, "", "{}"))
+    let ghost = std.bytes.Bytes.new()
+    nats.publish(mut ghost, "$$KV.apps.ghost", "", "", "{}")
+    r.tell("", ghost)
+
+    let key = "${r.work}/key"
+    let other = "${r.work}/other"
+    let public = std.text.trim(sh("build/scheduler key ${key}").out)
+    sh("build/scheduler key ${other}")
+    t.check("a key is private and never overwritten", sh("find ${key} -perm 600").out != "" && !sh("build/scheduler key ${key}").ok)
+    let image = "probe@${header(answer(ask(r.registry(), "HEAD", r.registry(), "/v2/kv/probe/manifests/1", ""), 5000).head, "docker-content-digest")}"
+    let one = r.app(image, "'interfaces':['http'],'copies':1")
+    let two = r.app(image, "'interfaces':['http'],'copies':2")
+
+    r.set("pair", r.app("blood:1", "'copies':2"))
+    t.soon("and one with two copies", 15) { r.homes("pair").len() == 2 }
+    let kept: Vec<Vec<str>> = [r.ids("probe"), r.ids("pair")]
+    r.restart_scheduler("TRUST=${public}")?
+    t.steadily("what already runs keeps running once only signed files count", 10) { r.ids("probe") == kept[0] && r.ids("pair") == kept[1] && r.code("probe", "/env") == 200 }
+    t.check("a file without a login ends up elsewhere", !r.log().contains("ghost"))
+    let good = r.signed(key, "signed", one)
+    r.set("signed", good)
+    t.soon("a signed file is taken", 15) { r.code("signed", "/fetch") == 502 }
+    let before = r.ids("signed")
+    t.check("an image by tag is not signed", r.signed(key, "tagged", r.app("probe:1", "'interfaces':['http']")) == "")
+    let bad: Vec<Entry> = [Entry { key: "an unsigned file", value: .Some(two.clone()) }, Entry { key: "another key", value: .Some(r.signed(other, "signed", two)) }, Entry { key: "a changed file", value: .Some(std.text.replace(good, one, two)) }]
+    for b in bad {
+        let refusals = times(r.log(), "signed refused: not signed for signed")
+        r.set("signed", b.value ?? "")
+        pause(2000)
+        t.check("${b.key} is refused", (b.value ?? "") != good && r.homes("signed").len() == 1 && r.ids("signed") == before && times(r.log(), "signed refused: not signed for signed") == refusals + 1)
+    }
+    r.set("elsewhere", good)
+    t.steadily("a file signed for one app is no good for another", 4) { r.ids("elsewhere").len() == 0 && r.ids("signed") == before }
+    r.drop(["signed", "elsewhere"])
+    r.restart_scheduler("")?
+    t.soon("a removed app is gone", 15) { r.ids("signed").len() == 0 }
+    t.failed
+}
+
+/// More apps than NATS looks up at once.
+fn many(mut r: Rig) -> u64 needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Broken } {
+    let t = Tally { failed: 0 }
+    r.push("probe:1", "build/probe.wasm")?
+    r.push("blood:1", "build/kv_blood.wasm")?
+    r.set("probe", r.probe("fixed", ""))
+    t.soon("an app to test with starts", 15) { r.code("probe", "/env") == 200 }
+    // NATS looks up at most 1024 keys at once, so a restarted scheduler has to load these in parts.
+    let idle: Vec<Entry> = []
+    let names: Vec<str> = ["last", "probe"]
+    for i in 0..1500 {
+        idle.push(Entry { key: "idle${i}", value: .Some(r.app("blood:1", "'copies':0")) })
+        names.push("idle${i}")
+    }
+    r.put(idle)
+    r.set("last", r.app("blood:1", ""))
+    t.soon("an app starts next to 1500 idle ones", 15) { r.code("last", "/") == 400 }
+    let before = r.placements()
+    r.restart_scheduler("")?
+    t.steadily("restarting the scheduler then stops nothing", 12) { r.code("probe", "/env") == 200 && r.code("last", "/") == 400 && r.placements() == before }
+    r.set("last", r.app("blood:1", "'copies':2"))
+    t.soon("and it still takes changes", 15) { r.homes("last").len() == 2 }
+
+    r.drop(names)
+    t.soon("removed apps are gone", 20) { r.placements().len() == 0 && r.routed().len() == 0 }
+    t.failed
+}
+
+/// An app falls asleep and wakes up.
+fn sleeps(mut r: Rig) -> u64 needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Broken } {
+    let t = Tally { failed: 0 }
+    r.push("blood:1", "build/kv_blood.wasm")?
+    r.set("sleepy", r.app("blood:1", "'copies':{'min':0,'max':1},'idleSeconds':10"))
+    pause(3000)
+    t.check("an app that may sleep does not start by itself", r.asleep())
+    let body = random_body()?
+    let start = std.sys.Clock.now()
+    let put = r.call("sleepy", "/big", body, 35000).status
+    t.check("a request wakes it and arrives whole", put >= 200 && put < 300)
+    say("     after ${(std.sys.Clock.now() - start) / MS} ms")
+    t.check("its answer comes back", r.big(body))
+    t.check("it stays awake while it is used", {
+        let good = true
+        let end = std.sys.Clock.now() + 28000 * MS
+        while std.sys.Clock.now() < end {
+            if !r.big(body) || r.ids("sleepy").len() == 0 { good = false }
+            pause(1000)
+        }
+        good
+    })
+    t.soon("and sleeps again when it is not", 40) { r.asleep() }
+
+    let starts = times(r.log(), "start sleepy")
+    let asked: Vec<std.os.Fd> = Vec.new()
+    for _ in 0..100 { if ask(r.web(), "GET", "sleepy.localhost", "/big", "") is .Some(fd) { asked.push(move fd) } }
+    let good: u64 = 0
+    Vec.drain_with<std.os.Fd>(move asked, { move fd: std.os.Fd =>
+        let a = answer(.Some(move fd), 35000)
+        if a.status == 200 && same(a.body, body) { good += 1 }
+    })
+    t.check("100 requests at once wake it once", good == 100 && times(r.log(), "start sleepy") == starts + 1)
+    t.failed
+}
+
+/// Requests that cannot be counted.
+fn blind(mut r: Rig) -> u64 needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Broken } {
+    let t = Tally { failed: 0 }
+    r.push("blood:1", "build/kv_blood.wasm")?
+    r.set("sleepy", r.app("blood:1", "'copies':{'min':0,'max':1},'idleSeconds':10"))
+    let body = random_body()?
+    t.soon("a request wakes it", 15) { r.call("sleepy", "/big", body, 35000).status == 204 }
+    must("kill -STOP ${r.pids.lookup("traefik") ?? 0}")?
+    t.steadily("nothing falls asleep while requests cannot be counted", 30) { r.ids("sleepy").len() != 0 }
+    must("kill -CONT ${r.pids.lookup("traefik") ?? 0}")?
+    t.soon("but it does after that", 40) { r.asleep() }
+    t.failed
+}
+
+/// A new scheduler, and sleeping apps.
+fn restarts(mut r: Rig) -> u64 needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Broken } {
+    let t = Tally { failed: 0 }
+    r.push("blood:1", "build/kv_blood.wasm")?
+    r.set("sleepy", r.app("blood:1", "'copies':{'min':0,'max':1},'idleSeconds':10"))
+    let body = random_body()?
+    pause(3000)
+    t.check("it is asleep", r.asleep())
+    r.restart_scheduler("")?
+    t.soon("a request that comes while the scheduler starts waits", 10) { r.call("sleepy", "/big", body, 35000).status == 204 }
+    t.soon("it sleeps once more", 40) { r.asleep() }
+    r.set("sleepy.copies", "0")
+    t.soon("0 copies turns it off for good", 15) { r.call("sleepy", "/big", "", 35000).status == 404 }
+    t.failed
+}
+
+fn random_body() -> Vec<u8> needs { std.sys.Random } fails { Broken } {
+    try { std.sys.Random.bytes(300_000)? } catch { _ => fail Broken { why: "no random bytes" } }
+}
+
+fn Rig.asleep(r: Rig) -> bool needs { std.sys.Process, std.sys.Fs } { r.ids("sleepy").len() == 0 && r.homes("sleepy").len() == 0 }
+
+fn Rig.big(r: Rig, body: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let a = r.call("sleepy", "/big", "", 35000)
+    a.status == 200 && same(a.body, body)
+}

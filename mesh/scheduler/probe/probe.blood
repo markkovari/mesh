@@ -1,4 +1,4 @@
-/// For test.py: `/env` answers with $$GREETING, anything else with the status of GET http://$$TARGET/, or 502 if that is not allowed.
+/// For the end-to-end tests: `/env` answers with $$GREETING, anything else with the status of GET http://$$TARGET/, or 502 if that is not allowed.
 namespace probe
 
 extern service Client {

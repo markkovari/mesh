@@ -361,6 +361,8 @@ const HEALTH: str = "{\"path\":\"/\",\"hostname\":\"health.invalid\",\"status\":
 const BODY: u64 = 10485760
 
 /// Traefik's file format, as JSON, which is also YAML. Replaced in one step, and only when it changed.
+/// `quick` has to say how many idle connections to keep: 200 is Traefik's own default, but a transport without a number
+/// keeps 2, and under load nearly every request then opens a new one until the machine is out of ports.
 fn State.publish_routes(mut s: State, names: [str]) needs { std.sys.Fs, std.sys.Stdio } {
     if s.config.routes.len() == 0 { return }
     let routers: Vec<str> = []
@@ -403,7 +405,7 @@ fn State.publish_routes(mut s: State, names: [str]) needs { std.sys.Fs, std.sys.
     }
     if door { services.push("\"wake.door\":{\"loadBalancer\":{\"serversTransport\":\"quick\",\"servers\":[{\"url\":\"http://${s.config.wake}\"}]}}") }
     let all = if routers.len() == 0 { "{}\n" } else {
-        "{\"http\":{\"serversTransports\":{\"quick\":{\"forwardingTimeouts\":{\"dialTimeout\":\"1s\"}}},\"middlewares\":{\"again\":{\"retry\":{\"attempts\":3}}},\"routers\":{${std.text.join(routers, ",")}},\"services\":{${std.text.join(services, ",")}}}}\n"
+        "{\"http\":{\"serversTransports\":{\"quick\":{\"maxIdleConnsPerHost\":200,\"forwardingTimeouts\":{\"dialTimeout\":\"1s\"}}},\"middlewares\":{\"again\":{\"retry\":{\"attempts\":3}}},\"routers\":{${std.text.join(routers, ",")}},\"services\":{${std.text.join(services, ",")}}}}\n"
     }
     if all == s.routes { return }
     let next = "${s.config.routes}.${s.id}"
