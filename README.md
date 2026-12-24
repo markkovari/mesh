@@ -115,8 +115,8 @@ Start the scheduler with `TRUST=PUBLIC_KEY` and deploy `shop.signed` instead. Si
 ## Tests
 
 ```sh
-build/e2e test                 # with real hosts; needs what "Try it" needs
-PORTS=100 build/e2e sleep      # sleeping apps; can run at the same time
+build/e2e                      # with real hosts; needs what "Try it" needs
+build/e2e places trust         # only these parts; PORTS=100 lets another run go on at the same time
 build/e2e scheduler            # benchmarks
 build/e2e apps out.csv         # also needs k6
 ```

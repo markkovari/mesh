@@ -1,5 +1,6 @@
 #!/bin/sh
 # Builds demo/, pipeline/, kv/ and mesh/ into build/ with the patched Blood in toolchain/, which setup.sh makes.
+# ./build.sh tests builds only what build/e2e needs, ./build.sh rest only the rest.
 # Needs: wasm-ld (`brew install lld`, or BLOOD_WASM_LD), a clang with the wasm backend, wasm-tools, wac, npm,
 # cargo with the wasm32-wasip2 and wasm32-unknown-unknown targets.
 set -eu
@@ -13,6 +14,19 @@ component() { # package-dir entry wit-dir world
   wasm-tools component new "build/$2.embed.wasm" -o "build/$2.wasm"
   rm "build/$2.embed.wasm"
 }
+# Both halves need this one.
+component kv/blood kv kv/wit kv
+mv build/kv.wasm build/kv_blood.wasm
+if [ "${1:-tests}" = tests ]; then
+# The scheduler for wasmCloud hosts, its tests, and the app they use.
+component mesh/scheduler/probe probe mesh/scheduler/probe/wit probe
+(cd mesh/scheduler && "$root/toolchain/blood" build scheduler.main --release -o "$root/build/scheduler.new")
+mv build/scheduler.new build/scheduler
+(cd mesh/scheduler/e2e && "$root/toolchain/blood" build e2e.main --release -o "$root/build/e2e.new")
+mv build/e2e.new build/e2e
+fi
+[ "${1:-rest}" = rest ] || exit 0
+
 component demo hello demo/wit app
 component pipeline/upper upper pipeline/wit upper-world
 component pipeline/app app pipeline/wit app-world
@@ -20,8 +34,6 @@ cargo build -q --release --target wasm32-wasip2 --manifest-path pipeline/source/
 wac compose pipeline/pipeline.wac -o build/pipeline.wasm \
   -d demo:source=build/target/wasm32-wasip2/release/source.wasm -d demo:upper=build/upper.wasm -d demo:app=build/app.wasm
 
-component kv/blood kv kv/wit kv
-mv build/kv.wasm build/kv_blood.wasm
 # Not wasm32-wasip2: its std would add WASI 0.2 imports.
 cargo build -q --release --target wasm32-unknown-unknown --manifest-path kv/rust/Cargo.toml --target-dir build/target
 wasm-tools component new build/target/wasm32-unknown-unknown/release/kv_rust.wasm -o build/kv_rust.wasm
@@ -38,10 +50,4 @@ for n in blood rust ts; do
 done
 (cd mesh/node && "$root/toolchain/blood" build node.main --release -o "$root/build/mesh.new")
 mv build/mesh.new build/mesh
-# The scheduler for wasmCloud hosts, its tests, and the app they use.
-component mesh/scheduler/probe probe mesh/scheduler/probe/wit probe
-(cd mesh/scheduler && "$root/toolchain/blood" build scheduler.main --release -o "$root/build/scheduler.new")
-mv build/scheduler.new build/scheduler
-(cd mesh/scheduler/e2e && "$root/toolchain/blood" build e2e.main --release -o "$root/build/e2e.new")
-mv build/e2e.new build/e2e
 echo "wasmtime run build/hello.wasm; wasmtime run build/pipeline.wasm"

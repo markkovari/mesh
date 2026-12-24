@@ -10,40 +10,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Only what the end-to-end tests wait for.
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: .github/tools.sh build
-      - name: LLVM 22 and the wasm targets
-        run: |
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/llvm.asc >/dev/null
-          echo "deb https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
-          sudo apt-get update -qq
-          sudo apt-get install -yqq --no-install-recommends clang-22 lld-22 llvm-22
-          echo /usr/lib/llvm-22/bin >>"$GITHUB_PATH"
-          rustup target add wasm32-wasip2 wasm32-unknown-unknown
-      - id: compiler
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            blood
-            toolchain
-          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('setup.sh', 'patches/*', '.github/tools.sh') }}
-      - name: Patched Blood compiler
-        if: steps.compiler.outputs.cache-hit != 'true'
-        run: ./setup.sh
-      - run: ./build.sh
-      - name: Unit tests
-        env:
-          BLOOD_TOOLCHAIN: local
-        run: |
-          export BLOOD_STD_STORE="$PWD/toolchain/std-store"
-          ./toolchain/blood test mesh/scheduler/scheduler.blood mesh/scheduler/app.blood mesh/scheduler/sign.blood mesh/scheduler/wake.blood \
-            mesh/place/place.blood nats/nats.blood mesh/scheduler/e2e/rig.blood mesh/scheduler/e2e/bench.blood
+      - uses: ./.github/actions/toolchain
+      - run: ./build.sh tests
       # A tar keeps the programs executable.
       - run: tar czf build.tar.gz build/scheduler build/e2e build/probe.wasm build/kv_blood.wasm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -52,14 +28,32 @@ jobs:
           path: build.tar.gz
           retention-days: 7
 
+  rest:
+    name: unit tests and other components
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - name: Unit tests
+        env:
+          BLOOD_TOOLCHAIN: local
+        run: |
+          export BLOOD_STD_STORE="$PWD/toolchain/std-store"
+          ./toolchain/blood test mesh/scheduler/scheduler.blood mesh/scheduler/app.blood mesh/scheduler/sign.blood mesh/scheduler/wake.blood \
+            mesh/place/place.blood nats/nats.blood mesh/scheduler/e2e/rig.blood mesh/scheduler/e2e/bench.blood
+      - run: ./build.sh rest
+
   e2e:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        part: [test, sleep]
+        part: [files, places, trust, many, sleeps, blind, restarts]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
