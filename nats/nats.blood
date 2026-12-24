@@ -161,6 +161,11 @@ pub fn connect(mut out: std.bytes.Bytes, token: [u8]) {
     out.push_bytes("}\r\n")
 }
 
+/// The opening command for a user with a password.
+pub fn login(mut out: std.bytes.Bytes, user: str, password: str) {
+    out.push_bytes("CONNECT {\"verbose\":false,\"headers\":true,\"no_responders\":true,\"user\":${std.json.encode(user)},\"pass\":${std.json.encode(password)}}\r\n")
+}
+
 /// `queue` may be empty.
 pub fn subscribe(mut out: std.bytes.Bytes, subject: [u8], queue: [u8], sid: u64) {
     out.push_bytes("SUB ")
@@ -202,6 +207,9 @@ test "what is published parses back" {
 }
 
 test "tokens cannot smuggle protocol" {
+    let out = std.bytes.Bytes.new()
+    login(mut out, "u", "a\"\r\nPUB x 0")
+    assert out.view_of().find_byte(0, out.len(), '\n') == out.len() - 1
     assert safe("a/b-c_1.d=")
     assert !safe("") && !safe("a b") && !safe("a\r\nPUB x 0") && !safe("a.>") && !safe("*") && !safe(".a")
 }

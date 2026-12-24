@@ -7,7 +7,14 @@
 ///   nats kv put apps NAME.copies 2         copies for now, for an autoscaler: kept within the file's min and max
 ///   scheduler check NAME.json ..           whether files would be accepted, for CI
 ///
-/// NATS_ADDR (127.0.0.1:4222), NATS_TOKEN, DOMAIN (localhost), and ROUTES: a file that Traefik watches
+///   scheduler key FILE                     make a key; prints the public half, for TRUST
+///   scheduler sign FILE NAME.json          print the signed file, to deploy instead of the plain one
+///
+/// With TRUST (public keys, commas between them) only signed files are taken, whose images are named by @sha256.
+/// That needs NATS logins that keep everybody else away from the hosts: see nats.conf. NATS cannot tell a signed file
+/// from an older one, so whoever may write to `apps` can still remove an app, roll it back, or change NAME.copies.
+///
+/// NATS_ADDR (127.0.0.1:4222), NATS_USER and NATS_PASSWORD, or NATS_TOKEN, DOMAIN (localhost), and ROUTES: a file that Traefik watches
 /// (`--providers.file.directory=DIR --providers.providersThrottleDuration=100ms`; it must follow within 3 seconds).
 /// Any number may run: they all compute the same placement, and a host refuses to start the same workload twice.
 /// Use a digest, or a new tag, for each version: an app only changes when its file does.
@@ -28,7 +35,16 @@ const BATCH: u64 = 128
 /// Messages asked for at a time when a bucket is loaded.
 const PAGE: u64 = 1000
 
-struct Config { addr: str, token: str, domain: str, routes: str }
+struct Config {
+    addr: str,
+    token: str,
+    user: str,
+    password: str,
+    domain: str,
+    routes: str,
+    /// Public keys, in hex. When there are any, only files signed by one of them are taken.
+    trusted: Vec<str>,
+}
 /// `known` once it has said what it runs: nothing is started there before that.
 struct Host { url: str, seen: u64, known: bool, labels: Map<str, str> }
 
@@ -141,7 +157,9 @@ fn State.fall_back(mut s: State) needs { std.sys.Stdio } {
         if s.apps.contains(name) { continue }
         for key in s.placed.keys_view() {
             if app_of(id_of(key)) != name { continue }
-            if App.read(name, s.config.domain, s.placed.lookup(key) ?? "") is .Some(app) && app.id == id_of(key) && !taken.contains(app.host) {
+            // No signature needed: a scheduler accepted this file before, and only schedulers write here. So turning on
+            // TRUST, or taking a key out of it, does not take running apps offline.
+            if App.read(name, s.config.domain, [], s.placed.lookup(key) ?? "") is .Some(app) && app.id == id_of(key) && !taken.contains(app.host) {
                 back.push(app)
                 break
             }
@@ -378,8 +396,8 @@ fn State.stored(mut s: State, key: [u8], body: [u8], removed: bool) needs { std.
         let _ = s.apps.remove(name)
         return
     }
-    let why = App.problem(name, s.config.domain, body)
-    if why != "" { s.refuse(name, why) } else { if App.read(name, s.config.domain, body) is .Some(app) { s.apps.insert(name, app) } }
+    let why = App.problem(name, s.config.domain, s.config.trusted, body)
+    if why != "" { s.refuse(name, why) } else { if App.read(name, s.config.domain, s.config.trusted, body) is .Some(app) { s.apps.insert(name, app) } }
 }
 
 /// Asks for the next part of a bucket. This goes through all messages in order, because NATS refuses to look up the
@@ -466,7 +484,7 @@ fn bucket(name: str) -> str {
 /// Follow changes first, then load what is there, so nothing falls in between. Creating a bucket again is harmless.
 fn State.hello(mut s: State) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    nats.connect(mut out, s.config.token)
+    if s.config.user == "" { nats.connect(mut out, s.config.token) } else { nats.login(mut out, s.config.user, s.config.password) }
     nats.subscribe(mut out, "$$KV.apps.>", "", 1)
     nats.subscribe(mut out, "$$KV.placements.>", "", 2)
     nats.subscribe(mut out, "runtime.operator.heartbeat.>", "", 3)
@@ -529,12 +547,17 @@ fn State.session(mut s: State, fd: std.os.Fd, signals: std.sys.SignalWatcher) ->
 
 fn env(name: str, fallback: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? fallback }
 
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
-    provide { std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Signals.Live, std.sys.SystemEnv } {
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    provide { std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Signals.Live, std.sys.SystemEnv, std.sys.Random.Live } {
         let args = std.os.args()
         if args.len() > 1 && args[0] == "check" { return check(args.slice(1, args.len()))? }
+        if args.len() == 2 && args[0] == "key" {
+            make_key(args[1])?
+            return 0
+        }
+        if args.len() == 3 && args[0] == "sign" { return signed(args[1], args[2])? }
         if args.len() > 0 {
-            say("usage: scheduler, or scheduler check NAME.json ..")
+            say("usage: scheduler, or scheduler check NAME.json .., key FILE, sign KEYFILE NAME.json")
             return 2
         }
         serve()?
@@ -550,20 +573,66 @@ fn base(file: [u8]) -> str {
 }
 
 /// Checks files named after their apps.
-fn check(files: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+fn check(files: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let trusted = trust()?
     let bad: u8 = 0
     for file in files {
         let name = base(file)
-        let why = if !place.valid(name) || name.len() > 50 { "the file must be named after the app: up to 50 of a-z, 0-9 and -" } else { App.problem(name, env("DOMAIN", "localhost"), std.sys.Fs.read(file)?) }
+        let why = if !place.valid(name) || name.len() > 50 { "the file must be named after the app: up to 50 of a-z, 0-9 and -" } else { App.problem(name, env("DOMAIN", "localhost"), trusted, std.sys.Fs.read(file)?) }
         say("${file}: ${if why == "" { "ok" } else { why }}")
         if why != "" { bad = 1 }
     }
     bad
 }
 
+/// The keys in TRUST. Anything there that is not a key stops the scheduler, rather than letting unsigned files in.
+fn trust() -> Vec<str> needs { std.sys.Stdio, std.sys.Env } fails { std.Malformed } {
+    let .Some(list) = std.sys.Env.var("TRUST") else { return [] }
+    let .Some(to) = keys(list) else {
+        say("TRUST must be public keys of 64 hex digits, with commas between them")
+        fail std.Malformed { at: 0 }
+    }
+    to
+}
+
+/// Never overwrites a file, and only its owner can read the new one.
+fn make_key(path: str) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    let secret = std.sys.Random.bytes(32)?
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = secret[i] }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    let wrote = try std.sys.Fs.write_all(fd, seed)
+    std.sys.Fs.close(move fd)?
+    if wrote is .Err(e) { fail e }
+    say("private key in ${path}, public key for TRUST:")
+    let _ = std.sys.Stdio.write_out_or_broken_pipe("${place.hex(std.crypto.ed25519_public(seed), 32)}\n")?
+}
+
+/// Prints a file with its signature.
+fn signed(key: str, file: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let seed: [u8; 32] = [0; 32]
+    let secret = std.sys.Fs.read(key)?
+    if secret.len() != 32 {
+        say("${key} is not a key made by: scheduler key FILE")
+        return 1
+    }
+    for i in 0..32 { seed[i] = secret[i] }
+    let value = sign(seed, base(file), plain(std.sys.Fs.read(file)?))
+    // As a scheduler that trusts this key will see it; the domain only matters for a default host name.
+    let why = App.problem(base(file), "localhost", [place.hex(std.crypto.ed25519_public(seed), 32)], value)
+    if why != "" {
+        say("${file}: ${why}")
+        return 1
+    }
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(value)?
+    0
+}
+
 /// Connects, and connects again whenever that breaks, until asked to stop. Apps keep running and routed meanwhile.
 fn serve() needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
-    let config = Config { addr: env("NATS_ADDR", "127.0.0.1:4222"), token: env("NATS_TOKEN", ""), domain: env("DOMAIN", "localhost"), routes: env("ROUTES", "") }
+    let trusted = trust()?
+    if trusted.len() == 0 { say("TRUST is not set: whoever can write to apps can run anything on the hosts") }
+    let config = Config { addr: env("NATS_ADDR", "127.0.0.1:4222"), token: env("NATS_TOKEN", ""), domain: env("DOMAIN", "localhost"), routes: env("ROUTES", ""), user: env("NATS_USER", ""), password: env("NATS_PASSWORD", ""), trusted: move trusted }
     let to = std.sys.SocketAddr.parse(config.addr)?
     let id = place.hex(std.crypto.sha256("${std.sys.Process.pid()} ${std.sys.Clock.now()} ${std.sys.Clock.wall()}"), 6)
     let signals = std.sys.Signals.open([.Int, .Term])?
@@ -595,14 +664,14 @@ fn named(id: str) -> Map<str, str> {
 }
 
 fn sample(copies: u64) -> State {
-    let config = Config { addr: "", token: "", domain: "test", routes: "" }
+    let config = Config { addr: "", token: "", domain: "test", routes: "", user: "", password: "", trusted: [] }
     let s = State { id: "me", loading: Map.new(), loaded: 0, held: Map.new(), config: config, apps: Map.new(), refused: Map.new(), copies: Map.new(), plan: Map.new(), short: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), steady: Map.new(), routes: "" }
     s.add("app", "1", copies)
     for id in ["h1", "h2", "h3"] { s.hosts.insert(id.clone(), Host { url: "http://${id}:80", seen: 0, known: true, labels: named(id) }) }
     s
 }
 
-fn State.add(mut s: State, name: str, tag: str, copies: u64) { if App.read(name, "test", "{\"image\":\"${tag}\",\"copies\":${copies}}") is .Some(app) { s.apps.insert(name.clone(), app) } }
+fn State.add(mut s: State, name: str, tag: str, copies: u64) { if App.read(name, "test", [], "{\"image\":\"${tag}\",\"copies\":${copies}}") is .Some(app) { s.apps.insert(name.clone(), app) } }
 
 fn count(bytes: std.bytes.Bytes, what: str) -> u64 {
     let n: u64 = 0
@@ -687,6 +756,12 @@ test "a refused file keeps the last good version, also for a scheduler that neve
         for i in 0..8 { s.tick(mut out, i) }
         assert s.wanted("app") == good
         assert count(out, ".workload.stop ") == 0 && count(out, ".workload.start ") == 0
+        // The same once only signed files count.
+        s.apps = Map.new()
+        s.config.trusted = ["none"]
+        s.stored("app", "{\"image\":\"1\",\"copies\":3}", false)
+        s.tick(mut out, 9)
+        assert s.refused.contains("app") && s.wanted("app") == good
     }
 }
 

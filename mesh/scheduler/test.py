@@ -1,8 +1,8 @@
 """End-to-end test of the scheduler and its app files, with real hosts. Needs the same as bench.py: python3 mesh/scheduler/test.py"""
-import json, pathlib, signal, sys, time, urllib.request
+import json, pathlib, signal, subprocess, sys, time, urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import bench
-from bench import NATS, REGISTRY, ROOT, app, code, put, routed, routes, running, until
+from bench import REGISTRY, ROOT, app, code, put, routed, running, until
 
 failed = 0
 
@@ -34,10 +34,25 @@ def ids(name):
     return sorted(k for k in bench.placements() if k.split(".", 1)[1][:-13] == name)
 
 
-def restart_scheduler():
+def restart_scheduler(**env):
     running["scheduler"].kill()
     running["scheduler"].wait()
-    bench.spawn("scheduler", ROOT / "build/scheduler", NATS_ADDR=f"127.0.0.1:{NATS}", ROUTES=str(routes))
+    bench.scheduler(**env)
+
+
+def tool(*args):
+    return subprocess.run([ROOT / "build/scheduler", *args], capture_output=True, text=True)
+
+
+def denied(user, subject, reply="", body="{}"):
+    """Whether NATS refuses to take this message from this user."""
+    s = bench.connect(user)
+    s.sendall(f"PUB {subject} {reply} {len(body)}\r\n{body}\r\nPING\r\n".encode())
+    seen = b""
+    while b"PONG" not in seen:
+        seen += s.recv(4096)
+    s.close()
+    return b"Permissions Violation" in seen
 
 
 bench.up()
@@ -76,7 +91,7 @@ try:
     soon("and the good version still moves off a dead host", lambda: lost not in routed().get("probe", [lost]) and code("probe", "/env") == 200, 20)
     bench.host(int(lost[-1]))
     put([("probe", probe("fixed"))])
-    soon("a corrected file is taken", lambda: code("probe", "/env") == 200 and text("probe", "/env") == "fixed")
+    soon("a corrected file is taken", lambda: all(code("probe", "/env") == 200 and text("probe", "/env") == "fixed" for _ in range(20)))
 
     put([("aaa", app("blood:1", host="probe.localhost"))])
     steadily("another app cannot take its host name", lambda: text("probe", "/env") == "fixed" and not ids("aaa"))
@@ -114,6 +129,49 @@ try:
     time.sleep(2.5)
     check("a frozen host gets no more requests", all(code("pair") == 400 for _ in range(20)) and len(routed()["pair"]) == 2)
     running[host].send_signal(signal.SIGCONT)
+
+    check("a deployer cannot command a host", denied("deployer", "runtime.host.host1.workload.start"))
+    check("nor have JetStream send a stored file to one", denied("deployer", "$JS.API.DIRECT.GET.KV_apps", "runtime.host.host1.workload.start", '{"last_by_subj":"$KV.apps.probe"}')
+          and denied("deployer", "$JS.API.CONSUMER.CREATE.KV_apps"))
+    check("nor write where the scheduler keeps its records", denied("deployer", "$KV.placements.host1.x"))
+    check("a host can only answer", denied("host", "$KV.apps.x") and denied("host", "runtime.host.host1.workload.start"))
+    s = bench.connect(None)
+    s.sendall(b"PUB $KV.apps.ghost 2\r\n{}\r\nPING\r\n")
+    s.recv(4096)
+    s.close()
+
+    key, other = bench.work / "key", bench.work / "other"
+    public = tool("key", key).stdout.strip()
+    tool("key", other)
+    check("a key is private and never overwritten", key.stat().st_mode & 0o777 == 0o600 and tool("key", key).returncode != 0)
+    head = urllib.request.Request(f"http://{REGISTRY}/v2/kv/probe/manifests/1", method="HEAD", headers={"Accept": "application/vnd.oci.image.manifest.v1+json"})
+    image = "probe@" + urllib.request.urlopen(head).headers["Docker-Content-Digest"]
+
+    def signed(by, name="signed", image=image, **more):
+        file = bench.work / f"{name}.json"
+        file.write_text(app(image, interfaces=http, **more))
+        return tool("sign", by, file).stdout
+
+    # Not "other", whose refused version is dropped now.
+    running_now = lambda: [ids(name) for name in ("probe", "placed", "pair")]
+    before = running_now()
+    restart_scheduler(TRUST=public)
+    steadily("what already runs keeps running once only signed files count", lambda: running_now() == before and code("probe", "/env") == 200, 10)
+    check("a file without a login ends up elsewhere", "ghost" not in (bench.work / "scheduler.log").read_text())
+    good = signed(key)
+    put([("signed", good)])
+    soon("a signed file is taken", lambda: code("signed", "/fetch") == 502)
+    before = ids("signed")
+    check("an image by tag is not signed", signed(key, "tagged", "probe:1") == "")
+    for what, value in (("an unsigned file", good.split("\n", 1)[1].replace('"copies": 1', '"copies": 2')), ("another key", signed(other, copies=2)), ("a changed file", good.replace('"copies": 1', '"copies": 2'))):
+        put([("signed", value)])
+        time.sleep(2)
+        check(f"{what} is refused", len(routed()["signed"]) == 1 and ids("signed") == before and "signed refused: not signed for signed" in (bench.work / "scheduler.log").read_text().splitlines()[-1])
+    put([("elsewhere", good)])
+    steadily("a file signed for one app is no good for another", lambda: not ids("elsewhere") and ids("signed") == before, 4)
+    put([("signed", None), ("elsewhere", None)])
+    restart_scheduler()
+    soon("a removed app is gone", lambda: not ids("signed"))
 
     # NATS looks up at most 1024 keys at once, so a restarted scheduler has to load these in parts.
     idle = [f"idle{i}" for i in range(1500)]

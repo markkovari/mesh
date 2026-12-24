@@ -3,5 +3,5 @@ Package {
     src: "."
     entry: "scheduler.main"
     deps: [Dep { name: "place", source: .Path { path: "../place" } }, Dep { name: "nats", source: .Path { path: "../../nats" } }]
-    caps: [.Net, .Process, .Fs, .Env, .Clock, .Stdio]
+    caps: [.Net, .Process, .Fs, .Env, .Clock, .Stdio, .Random]
 }

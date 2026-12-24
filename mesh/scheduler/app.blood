@@ -31,7 +31,7 @@ pub struct App {
     pub body: str,
     /// `NAME-` and 12 hex digits of `body`: a change of only the copies or the placement restarts nothing that may stay.
     pub id: str,
-    /// The file itself.
+    /// The file itself, with its signature.
     pub source: str,
 }
 
@@ -64,7 +64,10 @@ fn matches(c: std.json.Cursor) -> Vec<Match> fails { Wrong, std.json.Bad } {
     to
 }
 
-pub fn App.parse(name: str, domain: str, file: [u8]) -> App fails { Wrong, std.json.Bad } {
+/// With `trusted` keys, only what one of them signed is accepted. Without, a signature is not looked at.
+pub fn App.parse(name: str, domain: str, trusted: Vec<str>, value: [u8]) -> App fails { Wrong, std.json.Bad } {
+    let file = plain(value)
+    if trusted.len() != 0 && !vouched(trusted, name, value) { fail Wrong { why: "not signed for ${name} by a trusted key" } }
     let image = ""
     let min: u64 = 1
     let max: u64 = 1
@@ -115,6 +118,7 @@ pub fn App.parse(name: str, domain: str, file: [u8]) -> App fails { Wrong, std.j
         }
     }
     if image.len() == 0 { fail Wrong { why: "image is missing" } }
+    if trusted.len() != 0 && !pinned(image) { fail Wrong { why: "a signed file must name its image by @sha256:.., as a tag can change" } }
     if min > max { fail Wrong { why: "copies: min is more than max" } }
     if !hostname(host) { fail Wrong { why: "host ${host} is not a plain lowercase host name" } }
     let http = false
@@ -132,13 +136,13 @@ pub fn App.parse(name: str, domain: str, file: [u8]) -> App fails { Wrong, std.j
     let resources = "{\"environment\":{${std.text.join(environment, ",")}},\"allowedHosts\":${std.json.encode(allowed)}}"
     let body = "{\"namespace\":\"default\",\"name\":\"${name}\",\"witWorld\":{\"components\":[{\"name\":\"${name}\",\"image\":${std.json.encode(image)},\"localResources\":${resources}}],\"hostInterfaces\":[${std.text.join(links, ",")}]}}"
     let id = "${name}-${place.hex(std.crypto.sha256(body), 6)}"
-    App { image: image, min: min, max: max, host: if http { host } else { "" }, selector: selector, prefer: prefer, body: body, id: id, source: text(file) }
+    App { image: image, min: min, max: max, host: if http { host } else { "" }, selector: selector, prefer: prefer, body: body, id: id, source: text(value) }
 }
 
 /// Why a file is refused, or nothing.
-pub fn App.problem(name: str, domain: str, file: [u8]) -> str {
+pub fn App.problem(name: str, domain: str, trusted: Vec<str>, file: [u8]) -> str {
     try {
-        App.parse(name, domain, file)?
+        App.parse(name, domain, trusted, file)?
         ""
     } catch {
         Wrong { why } => why
@@ -146,23 +150,23 @@ pub fn App.problem(name: str, domain: str, file: [u8]) -> str {
     }
 }
 
-pub fn App.read(name: str, domain: str, file: [u8]) -> Option<App> {
-    try { .Some(App.parse(name, domain, file)?) } catch {
+pub fn App.read(name: str, domain: str, trusted: Vec<str>, file: [u8]) -> Option<App> {
+    try { .Some(App.parse(name, domain, trusted, file)?) } catch {
         Wrong { .. } => .None
         std.json.Bad { .. } => .None
     }
 }
 
 test "a full file, and the smallest one" {
-    let .Some(full) = App.read("a", "test", "{\"image\":\"i\",\"copies\":{\"min\":0,\"max\":5},\"host\":\"x.test\",\"interfaces\":[\"http\",\"keyvalue\"],\"environment\":{\"K\":\"v\\\"\"},\"allowedHosts\":[\"https://b\"]}") else { assert false; return }
+    let .Some(full) = App.read("a", "test", [], "{\"image\":\"i\",\"copies\":{\"min\":0,\"max\":5},\"host\":\"x.test\",\"interfaces\":[\"http\",\"keyvalue\"],\"environment\":{\"K\":\"v\\\"\"},\"allowedHosts\":[\"https://b\"]}") else { assert false; return }
     assert full.min == 0 && full.max == 5 && full.host == "x.test"
     assert full.body.contains("\"environment\":{\"K\":\"v\\\"\"},\"allowedHosts\":[\"https://b\"]")
-    let .Some(small) = App.read("a", "test", "{\"image\":\"i\"}") else { assert false; return }
+    let .Some(small) = App.read("a", "test", [], "{\"image\":\"i\"}") else { assert false; return }
     assert small.min == 1 && small.max == 1 && small.host == "a.test"
     assert small.body.contains("\"allowedHosts\":[]") && !small.body.contains("keyvalue")
-    let .Some(more) = App.read("a", "test", "{\"image\":\"i\",\"copies\":3}") else { assert false; return }
+    let .Some(more) = App.read("a", "test", [], "{\"image\":\"i\",\"copies\":3}") else { assert false; return }
     assert more.id == small.id && full.id != small.id
-    let .Some(placed) = App.read("a", "test", "{\"image\":\"i\",\"hostSelector\":{\"hostgroup\":\"g\"},\"prefer\":[{\"osArch\":\"x\"}]}") else { assert false; return }
+    let .Some(placed) = App.read("a", "test", [], "{\"image\":\"i\",\"hostSelector\":{\"hostgroup\":\"g\"},\"prefer\":[{\"osArch\":\"x\"}]}") else { assert false; return }
     assert placed.id == small.id && placed.selector.len() == 1 && placed.prefer.len() == 1
 }
 
@@ -170,6 +174,6 @@ test "what is not understood is refused" {
     for file in ["", "i:1", "[]", "{}", "{\"image\":1}", "{\"image\":\"i\",\"allowedHost\":[]}", "{\"image\":\"i\",\"copies\":{\"min\":2,\"max\":1}}", "{\"image\":\"i\",\"copies\":{\"max\":1}}",
         "{\"image\":\"i\",\"copies\":-1}", "{\"image\":\"i\",\"host\":\"a`) || Host(`b\"}", "{\"image\":\"i\",\"interfaces\":[\"filesystem\"]}", "{\"image\":\"i\",\"environment\":{\"K\":1}}", "{\"image\":\"i\"} x",
         "{\"image\":\"i\",\"hostSelector\":{\"hostgroups\":\"g\"}}", "{\"image\":\"i\",\"prefer\":[{}]}"] {
-        assert App.problem("a", "test", file) != ""
+        assert App.problem("a", "test", [], file) != ""
     }
 }

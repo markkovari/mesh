@@ -13,6 +13,7 @@ NATS, MONITOR, WEB, REGISTRY = 14270, 14271, "127.0.0.1:18080", "127.0.0.1:18056
 work = pathlib.Path(tempfile.mkdtemp(prefix="sched-bench-"))
 routes = work / "routes/apps.yaml"
 running, hosts = {}, {}
+password = lambda user: f"{user}-test"
 
 
 def spawn(name, *args, **env):
@@ -25,7 +26,11 @@ def host(n):
     home.mkdir(exist_ok=True)
     url = f"nats://127.0.0.1:{NATS}"
     spawn(f"host{n}", WASH, "host", "--non-interactive", "--host-id", f"host{n}", "--host-name", "127.0.0.1", "--host-group", f"group{n}", "--environment", "test", "--user-config", work / "host.yaml",
-          "--http-addr", f"127.0.0.1:1809{n}", "--allow-insecure-registries", "--allow-host-loopback", "--scheduler-nats-url", url, "--data-nats-url", url, HOME=str(home))
+          "--http-addr", f"127.0.0.1:1809{n}", "--allow-insecure-registries", "--allow-host-loopback", "--scheduler-nats-url", url, "--scheduler-nats-user", "host", "--scheduler-nats-password-file", work / "host.password", "--data-nats-url", url, HOME=str(home))
+
+
+def scheduler(**env):
+    spawn("scheduler", ROOT / "build/scheduler", NATS_ADDR=f"127.0.0.1:{NATS}", NATS_USER="scheduler", NATS_PASSWORD=password("scheduler"), ROUTES=str(routes), **env)
 
 
 def up():
@@ -33,11 +38,13 @@ def up():
     config = (ROOT / "mesh/scheduler/host.yaml").read_text().replace("4222", str(NATS))
     (work / "host.yaml").write_text(config)
     subprocess.run(["docker", "run", "-d", "--rm", "--name", "sched-bench-registry", "-p", f"{REGISTRY}:5000", "registry:2"], check=True, stdout=subprocess.DEVNULL)
-    spawn("nats", "nats-server", "-a", "127.0.0.1", "-p", NATS, "-m", MONITOR, "-js", "-sd", work / "js")
+    (work / "host.password").write_text(password("host"))
+    spawn("nats", "nats-server", "-c", ROOT / "mesh/scheduler/nats.conf", "-a", "127.0.0.1", "-p", NATS, "-m", MONITOR, "-sd", work / "js",
+          **{f"{u.upper()}_PASSWORD": password(u) for u in ("deployer", "scheduler", "host", "operator", "apps")})
     time.sleep(1.5)
     subprocess.run(["nats", "-s", f"127.0.0.1:{NATS}", "kv", "add", "bench"], check=True, stdout=subprocess.DEVNULL)
     spawn("traefik", TRAEFIK, f"--entrypoints.web.address={WEB}", f"--providers.file.directory={work}/routes", "--providers.providersThrottleDuration=100ms", "--log.level=ERROR")
-    spawn("scheduler", ROOT / "build/scheduler", NATS_ADDR=f"127.0.0.1:{NATS}", ROUTES=str(routes))
+    scheduler()
     time.sleep(1.5)
     for n in (1, 2, 3):
         host(n)
@@ -64,10 +71,15 @@ def app(image, copies=1, interfaces=("http", "keyvalue"), **more):
     return json.dumps(dict(image=f"{REGISTRY}/kv/{image}", copies=copies, interfaces=interfaces, **more))
 
 
+def connect(user="deployer"):
+    s = socket.create_connection(("127.0.0.1", NATS))
+    s.sendall(b"CONNECT " + json.dumps(dict(headers=True, verbose=False, **(dict(user=user, **{"pass": password(user)}) if user else {}))).encode() + b"\r\n")
+    return s
+
+
 def put(entries):
     """Many keys at once, over one connection; a value of None deletes."""
-    s = socket.create_connection(("127.0.0.1", NATS))
-    s.sendall(b"CONNECT {\"headers\":true}\r\n")
+    s = connect()
     for key, value in entries:
         if value is None:
             head = b"NATS/1.0\r\nKV-Operation: DEL\r\n\r\n"
@@ -121,7 +133,7 @@ def messages():
 
 def placements():
     # An empty bucket is a sentence, not a key.
-    return [w for w in subprocess.run(["nats", "-s", f"127.0.0.1:{NATS}", "kv", "ls", "placements"], capture_output=True, text=True).stdout.split() if "." in w]
+    return [w for w in subprocess.run(["nats", "-s", f"127.0.0.1:{NATS}", "--user", "operator", "--password", password("operator"), "kv", "ls", "placements"], capture_output=True, text=True).stdout.split() if "." in w]
 
 
 def show(seconds):
