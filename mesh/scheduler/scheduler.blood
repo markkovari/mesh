@@ -283,6 +283,10 @@ fn State.ask(s: State, mut out: std.bytes.Bytes) {
     }
 }
 
+/// Lets the proxy skip a dead host before this scheduler gives up on it. It asks the host, not the app: no app has this
+/// name, so a live host answers 404, and an app's own errors never take it offline.
+const HEALTH: str = "{\"path\":\"/\",\"hostname\":\"health.invalid\",\"status\":404,\"interval\":\"1s\",\"unhealthyInterval\":\"1s\",\"timeout\":\"1s\"}"
+
 /// Traefik's file format, as JSON, which is also YAML. Replaced in one step, and only when it changed.
 fn State.publish_routes(mut s: State, names: [str]) needs { std.sys.Fs, std.sys.Stdio } {
     if s.config.routes.len() == 0 { return }
@@ -308,10 +312,12 @@ fn State.publish_routes(mut s: State, names: [str]) needs { std.sys.Fs, std.sys.
         }
         if urls.len() == 0 { continue }
         routers.push("\"${name}\":{\"rule\":\"Host(`${app.host}`)\",\"service\":\"${name}\",\"middlewares\":[\"again\"]}")
-        services.push("\"${name}\":{\"loadBalancer\":{\"servers\":[${std.text.join(urls, ",")}]}}")
+        // With one copy there is nowhere else to go, and every check costs the proxy a little.
+        let health = if urls.len() > 1 { "\"healthCheck\":${HEALTH}," } else { "" }
+        services.push("\"${name}\":{\"loadBalancer\":{${health}\"serversTransport\":\"quick\",\"servers\":[${std.text.join(urls, ",")}]}}")
     }
     let all = if routers.len() == 0 { "{}\n" } else {
-        "{\"http\":{\"middlewares\":{\"again\":{\"retry\":{\"attempts\":3}}},\"routers\":{${std.text.join(routers, ",")}},\"services\":{${std.text.join(services, ",")}}}}\n"
+        "{\"http\":{\"serversTransports\":{\"quick\":{\"forwardingTimeouts\":{\"dialTimeout\":\"1s\"}}},\"middlewares\":{\"again\":{\"retry\":{\"attempts\":3}}},\"routers\":{${std.text.join(routers, ",")}},\"services\":{${std.text.join(services, ",")}}}}\n"
     }
     if all == s.routes { return }
     let next = "${s.config.routes}.${s.id}"

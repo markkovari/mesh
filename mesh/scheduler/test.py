@@ -1,5 +1,5 @@
 """End-to-end test of the scheduler and its app files, with real hosts. Needs the same as bench.py: python3 mesh/scheduler/test.py"""
-import json, pathlib, sys, time, urllib.request
+import json, pathlib, signal, sys, time, urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import bench
 from bench import NATS, REGISTRY, ROOT, app, code, put, routed, routes, running, until
@@ -106,6 +106,15 @@ try:
     steadily("a selector that fits no host stops nothing", lambda: code("placed") == 400 and where("placed") == ["2"])
     check("which is logged", "only 0 hosts will do" in (bench.work / "scheduler.log").read_text())
 
+    # Longer than Traefik's check takes, shorter than the scheduler's: only the proxy can know.
+    put([("pair", app("blood:1", copies=2, hostSelector=everywhere))])
+    soon("an app runs twice", lambda: len(routed().get("pair", [])) == 2 and code("pair") == 400)
+    host = f"host{routed()['pair'][0][-1]}"
+    running[host].send_signal(signal.SIGSTOP)
+    time.sleep(2.5)
+    check("a frozen host gets no more requests", all(code("pair") == 400 for _ in range(20)) and len(routed()["pair"]) == 2)
+    running[host].send_signal(signal.SIGCONT)
+
     # NATS looks up at most 1024 keys at once, so a restarted scheduler has to load these in parts.
     idle = [f"idle{i}" for i in range(1500)]
     put([(name, app("blood:1", copies=0)) for name in idle])
@@ -118,7 +127,7 @@ try:
     soon("and it still takes changes", lambda: len(routed().get("last", [])) == 2)
 
     put([(name, None) for name in idle + ["last"]])
-    put([("other", None), ("aaa", None), ("probe", None), ("placed", None)])
+    put([("other", None), ("aaa", None), ("probe", None), ("placed", None), ("pair", None)])
     soon("removed apps are gone", lambda: not bench.placements() and not routed(), 20)
 finally:
     print((bench.work / "scheduler.log").read_text().count("refused"), "refusals logged")
