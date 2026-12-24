@@ -97,6 +97,17 @@ fn Rig.scheduler(mut r: Rig, more: str) needs { std.sys.Process, std.sys.Fs } fa
     r.spawn("scheduler", "NATS_ADDR=${r.at(14270)} NATS_USER=scheduler NATS_PASSWORD=${password("scheduler")} ROUTES=${r.routes()} WAKE=${r.at(18081)} METRICS=${r.at(18082)} ${more} build/scheduler")?
 }
 
+fn Rig.proxy(mut r: Rig, name: str, routes: str, web: u64, metrics: u64) needs { std.sys.Process, std.sys.Fs } fails { Broken } {
+    r.spawn(name, "${r.traefik} --entrypoints.web.address=${r.at(web)} --providers.file.directory=${r.work}/${routes} --providers.providersThrottleDuration=100ms --log.level=ERROR --entrypoints.metrics.address=${r.at(metrics)} --metrics.prometheus.entrypoint=metrics")?
+}
+
+/// A second scheduler with its own proxy, as on another machine.
+fn Rig.second(mut r: Rig) needs { std.sys.Process, std.sys.Fs } fails { Broken } {
+    must("mkdir ${r.work}/routes2")?
+    r.proxy("traefik2", "routes2", 18070, 18072)?
+    r.spawn("scheduler2", "NATS_ADDR=${r.at(14270)} NATS_USER=scheduler NATS_PASSWORD=${password("scheduler")} ROUTES=${r.work}/routes2/apps.yaml WAKE=${r.at(18071)} METRICS=${r.at(18072)} build/scheduler")?
+}
+
 fn Rig.up(mut r: Rig) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Broken } {
     let registry = "e2e-registry-${r.ports}"
     must("test -x build/scheduler && mkdir ${r.work}/routes && sed s/4222/${14270 + r.ports}/g mesh/scheduler/host.yaml >${r.work}/host.yaml && printf %s ${password("host")} >${r.work}/host.password")?
@@ -108,7 +119,7 @@ fn Rig.up(mut r: Rig) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails
     r.spawn("nats", "${logins} nats-server -c mesh/scheduler/nats.conf -a 127.0.0.1 -p ${14270 + r.ports} -m ${14271 + r.ports} -sd ${r.work}/js")?
     pause(1500)
     must("nats -s ${r.at(14270)} kv add bench")?
-    r.spawn("traefik", "${r.traefik} --entrypoints.web.address=${r.web()} --providers.file.directory=${r.work}/routes --providers.providersThrottleDuration=100ms --log.level=ERROR --entrypoints.metrics.address=${r.at(18082)} --metrics.prometheus.entrypoint=metrics")?
+    r.proxy("traefik", "routes", 18080, 18082)?
     r.scheduler("")?
     pause(1500)
     for n in 1..4 { r.host(n)? }
@@ -116,7 +127,7 @@ fn Rig.up(mut r: Rig) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails
 }
 
 fn Rig.down(mut r: Rig) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    for name in ["host3", "host2", "host1", "scheduler", "traefik", "nats"] { if r.pids.contains(name) { r.end(name, 15) } }
+    for name in ["host3", "host2", "host1", "scheduler2", "traefik2", "scheduler", "traefik", "nats"] { if r.pids.contains(name) { r.end(name, 15) } }
     // Then the janitor stays away: the next run may use the same ports already.
     if sh("docker rm -f e2e-registry-${r.ports}").ok { sh("touch ${r.work}/done") }
     say("logs in ${r.work}")

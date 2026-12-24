@@ -1,6 +1,6 @@
 /// End-to-end tests and benchmarks of the scheduler, with real hosts. Run from the top of the repository:
 ///
-///   build/e2e PART ..                  tests: files, places, trust, many, sleeps, blind, restarts; all without a PART
+///   build/e2e PART ..                  tests: files, places, trust, many, sleeps, blind, restarts, several; all without a PART
 ///   build/e2e scheduler [N ..]         how the scheduler copes with N apps
 ///   build/e2e load [HISTORY.csv]       a short load test, compared with earlier ones in the file
 ///   build/e2e apps OUT.csv             requests through the whole setup
@@ -13,7 +13,7 @@ namespace e2e
 pub fn main() -> u8 {
     provide { std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Random.Live } {
         let args = std.os.args()
-        let parts: Vec<str> = ["files", "places", "trust", "many", "sleeps", "blind", "restarts"]
+        let parts: Vec<str> = ["files", "places", "trust", "many", "sleeps", "blind", "restarts", "several"]
         let jobs: Vec<str> = []
         if args.len() == 0 { jobs = parts.clone() } else { if args[0] == "scheduler" || (args[0] == "load" && args.len() <= 2) || (args[0] == "apps" && args.len() == 2) { jobs.push(args[0].clone()) } else {
             for a in args {
@@ -51,6 +51,7 @@ fn run(mut r: Rig, job: str, args: Vec<str>) -> u64 needs { std.sys.Net, std.sys
         "sleeps" => sleeps(mut r)?
         "blind" => blind(mut r)?
         "restarts" => restarts(mut r)?
+        "several" => several(mut r)?
         "load" => load(mut r, if args.len() == 2 { args[1].clone() } else { "" })?
         "scheduler" => {
             let counts: Vec<u64> = []

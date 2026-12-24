@@ -5,12 +5,19 @@
 /// METRICS is where the proxy counts requests. An app that had none for long enough sleeps again. Each use is kept in the
 /// bucket `used`, in seconds since 1970, so that all schedulers agree; their clocks must agree to within a few seconds.
 ///
+/// Before it stops an idle app, a scheduler says so on `scheduler.asleep.NAME`. The others then let no request reach the
+/// app unseen. A use soon after that calls the stop off; a later one is held until the app was stopped and started again.
+///
 /// A request is only counted once it is answered, so idleSeconds must be longer than an app's longest request.
 namespace scheduler
 
 const SECOND: u64 = 1_000_000_000
 /// How often requests are counted.
 const COUNT_NS: u64 = 5_000_000_000
+/// A use this soon after another scheduler said that an app falls asleep reaches it before it stops the app.
+const HEARD_NS: u64 = 2 * SECOND
+/// This long after, the app was stopped (HANDOVER ticks) and the hosts were asked again. Requests are held until then.
+const CLOSED_NS: u64 = 5 * SECOND
 /// Added to idleSeconds: a use may be this old before it is known.
 const UNCOUNTED: u64 = 12
 /// How long a request waits for its app.
@@ -95,6 +102,21 @@ fn State.asleep(s: State, name: str) -> bool {
     s.sleeps(name) && s.wall >= (s.used.lookup(name) ?? 0) + app.idle + UNCOUNTED
 }
 
+/// Whether another scheduler may stop the app although it is used.
+fn State.doomed(s: State, name: str) -> bool { s.closing.get_view(name) is .Some(c) && s.now >= c.first + HEARD_NS }
+
+/// A use that came in time: the app will not be stopped.
+fn State.reopen(mut s: State, name: str, now: u64) {
+    s.now = now
+    if !s.doomed(name) { let _ = s.closing.remove(name) }
+}
+
+fn State.forget_closed(mut s: State) {
+    let old: Vec<str> = []
+    for name in s.closing.keys_view() { if s.closing.get_view(name) is .Some(c) && s.now >= c.last + CLOSED_NS { old.push(name.clone()) } }
+    for name in old { let _ = s.closing.remove(name) }
+}
+
 /// Notes a use, at most once a second.
 fn State.note(mut s: State, mut out: std.bytes.Bytes, name: str) {
     if (s.used.lookup(name) ?? 0) >= s.wall { return }
@@ -107,6 +129,7 @@ fn State.wake(mut s: State, mut out: std.bytes.Bytes, name: str, now: u64) -> u6
     if !s.sleeps(name) { return 503 }
     if s.asleep(name) { say("waking ${name}") }
     s.note(mut out, name)
+    s.reopen(name, now)
     let homes = s.homes(name)
     // The proxy sends it to the first one.
     if homes.len() != 0 && s.runs(homes[0], s.wanted(name)) { return 503 }
@@ -275,5 +298,31 @@ test "an app sleeps when idle, and one request wakes it" {
         // Off is not asleep.
         s.stored("app.copies", "0", false)
         assert !s.sleeps("app")
+    }
+}
+
+test "a request for an app that another scheduler puts to sleep" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let s = sample(1)
+        s.config.wake = "w"
+        s.stored("app", "{\"image\":\"1\",\"copies\":{\"min\":0,\"max\":1},\"idleSeconds\":60}", false)
+        s.wall = 1000
+        s.used.insert("app", 999)
+        let key = "${s.homes("app")[0]}.${s.wanted("app")}"
+        s.placed.insert(key.clone(), "")
+        s.states.insert(key.clone(), true)
+        let out = std.bytes.Bytes.new()
+        // In time: it goes on running.
+        s.closing.insert("app", Closing { first: SECOND, last: SECOND })
+        assert s.wake(mut out, "app", 2 * SECOND) == 503 && !s.closing.contains("app")
+        // Too late: nothing is sent there or started until the stop is over, however often it is announced.
+        s.wall = 1002
+        s.closing.insert("app", Closing { first: SECOND, last: 3 * SECOND })
+        assert s.wake(mut out, "app", 4 * SECOND) == 0
+        let _ = s.states.remove(key.clone())
+        assert s.wake(mut out, "app", 7 * SECOND) == 0 && count(out, ".workload.start ") == 0
+        s.now = 8 * SECOND
+        s.forget_closed()
+        assert s.wake(mut out, "app", 8 * SECOND) == 0 && count(out, ".workload.start ") == 1
     }
 }

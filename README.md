@@ -109,7 +109,7 @@ Start the scheduler with `TRUST=PUBLIC_KEY` and deploy `shop.signed` instead. Si
 - **No TLS** in the example configuration.
 - **Deployers** can remove apps and put back older signed files.
 - **Sleeping apps:** `idleSeconds` must be longer than the longest request, and a sleeping app refuses bodies over 10 MB.
-- **Sleeping with several schedulers** is untested. A request may get a 404 in the second in which an app is stopped.
+- **Sleeping with several schedulers** needs clocks that agree to within a few seconds, and all schedulers of the same version. It is tested with two of them on one machine. A request that comes 2 to 6 seconds after an app fell asleep may wait a few seconds.
 - **Copies do not grow with load** by themselves.
 
 ## Tests
