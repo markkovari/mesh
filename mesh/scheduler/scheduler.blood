@@ -16,6 +16,8 @@
 ///
 /// NATS_ADDR (127.0.0.1:4222), NATS_USER and NATS_PASSWORD, or NATS_TOKEN, DOMAIN (localhost), and ROUTES: a file that Traefik watches
 /// (`--providers.file.directory=DIR --providers.providersThrottleDuration=100ms`; it must follow within 3 seconds).
+/// WAKE (an address to listen on) and METRICS (the address of Traefik's counts, `--metrics.prometheus.entrypoint`) let
+/// apps with idleSeconds in their file sleep: see wake.blood. Without them these apps just keep running.
 /// Any number may run: they all compute the same placement, and a host refuses to start the same workload twice.
 /// Use a digest, or a new tag, for each version: an app only changes when its file does.
 /// A file that is refused changes nothing: the last good version keeps running.
@@ -42,6 +44,8 @@ struct Config {
     password: str,
     domain: str,
     routes: str,
+    wake: str,
+    metrics: str,
     /// Public keys, in hex. When there are any, only files signed by one of them are taken.
     trusted: Vec<str>,
 }
@@ -77,9 +81,25 @@ struct State {
     started: Map<str, u64>,
     /// `HOST.WORKLOAD` for starts not answered yet.
     pending: Map<str, u64>,
-    /// For how many ticks an app has been running everywhere it should.
+    /// `HOST.WORKLOAD` for stops not answered yet. Until then the host may still call it running, or take a start for it
+    /// and then drop its route, so it counts as neither there nor gone.
+    stopping: Map<str, u64>,
+    /// The number of the last round of status requests, and for a stopped `HOST.WORKLOAD` the round it stopped in:
+    /// answers up to that one may be older than the stop.
+    round: u64,
+    stopped: Map<str, u64>,
+    /// For how many ticks an app has been running everywhere it should, and what that was: a change starts the count again.
     steady: Map<str, u32>,
+    shape: Map<str, str>,
     routes: str,
+    /// Seconds since 1970, now and when each app was last used.
+    wall: u64,
+    used: Map<str, u64>,
+    /// The proxy's request counts, whether they were ever read, when they were last asked for, and whether that fails.
+    counts: Map<str, str>,
+    counts_known: bool,
+    asked: u64,
+    blinded: bool,
 }
 
 fn app_of(workload: [u8]) -> str { if workload.len > 13 { text(workload[0..workload.len - 13]) } else { "" } }
@@ -95,8 +115,11 @@ fn text(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
 fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
 fn after(subject: [u8], prefix: str) -> [u8] { subject[prefix.len()..subject.len] }
 
-/// The hosts that should run `name`.
-fn State.targets(s: State, name: str) -> Vec<str> {
+/// The hosts that should run `name` now.
+fn State.targets(s: State, name: str) -> Vec<str> { if s.asleep(name) { [] } else { s.homes(name) } }
+
+/// The hosts that should run `name` when it is awake.
+fn State.homes(s: State, name: str) -> Vec<str> {
     let to: Vec<str> = []
     let .Some(app) = s.apps.get_view(name) else { return to }
     let wish = s.copies.lookup(name) ?? 1
@@ -196,6 +219,36 @@ fn State.settle_hosts(mut s: State) needs { std.sys.Stdio } {
     }
 }
 
+/// How many starts each host still has to answer.
+fn State.owed(s: State) -> Map<str, u64> {
+    let owed: Map<str, u64> = Map.new()
+    for key in s.pending.keys_view() { owed.insert(host_of(key), (owed.lookup(host_of(key)) ?? 0) + 1) }
+    owed
+}
+
+/// Starts an app wherever it is planned and not there yet.
+fn State.launch(mut s: State, mut out: std.bytes.Bytes, name: str, now: u64, mut owed: Map<str, u64>) needs { std.sys.Stdio } {
+    let targets = s.planned(name)
+    let id = s.wanted(name)
+    for host in targets {
+        let key = "${host}.${id}"
+        // Same workload, newer limits: keep the file to fall back on up to date.
+        if s.placed.lookup(key) is .Some(file) && s.apps.get_view(name) is .Some(app) && file != app.source { nats.publish(mut out, "$$KV.placements.${key}", "", "", app.source) }
+        let resting = s.started.lookup(key) is .Some(at) && now - at < RETRY_NS
+        let known = s.hosts.get_view(host) is .Some(h) && h.known
+        let owes = owed.lookup(host) ?? 0
+        if !known || s.states.contains(key) || s.stopping.contains(key) || resting || owes >= PENDING { continue }
+        owed.insert(host.clone(), owes + 1)
+        s.pending.insert(key.clone(), now)
+        s.started.insert(key.clone(), now)
+        // Written first: nothing may run that no scheduler knows of.
+        let .Some(app) = s.apps.get_view(name) else { continue }
+        nats.publish(mut out, "$$KV.placements.${key}", "", "", app.source)
+        nats.publish(mut out, "runtime.host.${host}.workload.start", "_INBOX.${s.id}.start.${host}", "", "{\"workloadId\":\"${id}\",\"workload\":${app.body}}")
+        say("start ${id} on ${host}")
+    }
+}
+
 /// Asks every host what it runs, then starts and stops what the last answers call for.
 fn State.tick(mut s: State, mut out: std.bytes.Bytes, now: u64) needs { std.sys.Fs, std.sys.Stdio } {
     let gone: Vec<str> = []
@@ -205,12 +258,14 @@ fn State.tick(mut s: State, mut out: std.bytes.Bytes, now: u64) needs { std.sys.
     s.settle_hosts()
     s.fall_back()
     s.replan()
-    // Forget starts whose answer got lost.
+    // Forget starts and stops whose answer got lost.
+    let late: Vec<str> = []
+    for key in s.stopping.keys_view() { if now - (s.stopping.lookup(key) ?? 0) >= RETRY_NS { late.push(key.clone()) } }
+    for key in late { let _ = s.stopping.remove(key) }
     let lost: Vec<str> = []
     for key in s.pending.keys_view() { if now - (s.pending.lookup(key) ?? 0) >= RETRY_NS { lost.push(key.clone()) } }
     for key in lost { let _ = s.pending.remove(key) }
-    let owed: Map<str, u64> = Map.new()
-    for key in s.pending.keys_view() { owed.insert(host_of(key), (owed.lookup(host_of(key)) ?? 0) + 1) }
+    let owed = s.owed()
 
     let names: Vec<str> = []
     for name in s.apps.keys_view() { names.push(name.clone()) }
@@ -231,24 +286,13 @@ fn State.tick(mut s: State, mut out: std.bytes.Bytes, now: u64) needs { std.sys.
         let id = s.wanted(name)
         let running = true
         for host in targets { if !s.runs(host, id) { running = false } }
-        s.steady.insert(name.clone(), if running { (s.steady.lookup(name) ?? 0) + 1 } else { 0 })
-        for host in targets {
-            let key = "${host}.${id}"
-            // Same workload, newer limits: keep the file to fall back on up to date.
-            if s.placed.lookup(key) is .Some(file) && s.apps.get_view(name) is .Some(app) && file != app.source { nats.publish(mut out, "$$KV.placements.${key}", "", "", app.source) }
-            let resting = s.started.lookup(key) is .Some(at) && now - at < RETRY_NS
-            let known = s.hosts.get_view(host) is .Some(h) && h.known
-            let owes = owed.lookup(host) ?? 0
-            if !known || s.states.contains(key) || resting || owes >= PENDING { continue }
-            owed.insert(host.clone(), owes + 1)
-            s.pending.insert(key.clone(), now)
-            s.started.insert(key.clone(), now)
-            // Written first: nothing may run that no scheduler knows of.
-            let .Some(app) = s.apps.get_view(name) else { continue }
-            nats.publish(mut out, "$$KV.placements.${key}", "", "", app.source)
-            nats.publish(mut out, "runtime.host.${host}.workload.start", "_INBOX.${s.id}.start.${host}", "", "{\"workloadId\":\"${id}\",\"workload\":${app.body}}")
-            say("start ${id} on ${host}")
+        let shape = "${id} ${std.text.join(targets, " ")}"
+        if (s.shape.lookup(name) ?? "") != shape {
+            s.shape.insert(name.clone(), shape)
+            s.steady.insert(name.clone(), 0)
         }
+        s.steady.insert(name.clone(), if running { (s.steady.lookup(name) ?? 0) + 1 } else { 0 })
+        s.launch(mut out, name, now, mut owed)
     }
 
     let stale: Vec<str> = []
@@ -260,10 +304,17 @@ fn State.tick(mut s: State, mut out: std.bytes.Bytes, now: u64) needs { std.sys.
         if s.hosts.contains(host) && !wanted && (s.steady.lookup(name) ?? 0) > HANDOVER { stale.push(key.clone()) }
     }
     for key in stale {
+        if s.stopping.contains(key) { continue }
         if s.states.contains(key) {
-            nats.publish(mut out, "runtime.host.${host_of(key)}.workload.stop", "_INBOX.${s.id}.stop", "", "{\"workloadId\":\"${id_of(key)}\"}")
+            nats.publish(mut out, "runtime.host.${host_of(key)}.workload.stop", "_INBOX.${s.id}.stop.${key}", "", "{\"workloadId\":\"${id_of(key)}\"}")
             say("stop ${id_of(key)} on ${host_of(key)}")
-        } else { nats.publish(mut out, "$$KV.placements.${key}", "", "KV-Operation: DEL\r\n", "") }
+            // Nobody may be sent there any more.
+            s.states.insert(key.clone(), false)
+            s.stopping.insert(key.clone(), now)
+        } else {
+            let _ = s.stopped.remove(key)
+            nats.publish(mut out, "$$KV.placements.${key}", "", "KV-Operation: DEL\r\n", "")
+        }
     }
 
     s.ask(mut out)
@@ -279,7 +330,8 @@ fn State.lose(mut s: State, host: str) needs { std.sys.Stdio } {
 }
 
 /// Status requests; the answer also shows that the host is alive.
-fn State.ask(s: State, mut out: std.bytes.Bytes) {
+fn State.ask(mut s: State, mut out: std.bytes.Bytes) {
+    s.round += 1
     for host in s.hosts.keys_view() {
         let ids: Vec<str> = []
         for key in s.placed.keys_view() { if nats.starts(key, 0, "${host}.") { ids.push(id_of(key)) } }
@@ -287,7 +339,7 @@ fn State.ask(s: State, mut out: std.bytes.Bytes) {
         let at: u64 = 0
         while at < ids.len() {
             let end = if at + BATCH < ids.len() { at + BATCH } else { ids.len() }
-            nats.publish(mut out, "runtime.host.${host}.workload.status.batch", "_INBOX.${s.id}.status.${host}", "", "{\"workloadIds\":${std.json.encode(ids.slice(at, end))}}")
+            nats.publish(mut out, "runtime.host.${host}.workload.status.batch", "_INBOX.${s.id}.status.${host}.${s.round}", "", "{\"workloadIds\":${std.json.encode(ids.slice(at, end))}}")
             at = end
         }
     }
@@ -305,11 +357,15 @@ fn State.ask(s: State, mut out: std.bytes.Bytes) {
 /// name, so a live host answers 404, and an app's own errors never take it offline.
 const HEALTH: str = "{\"path\":\"/\",\"hostname\":\"health.invalid\",\"status\":404,\"interval\":\"1s\",\"unhealthyInterval\":\"1s\",\"timeout\":\"1s\"}"
 
+/// The largest body the proxy keeps for an app that is waking up; it answers 413 to more.
+const BODY: u64 = 10485760
+
 /// Traefik's file format, as JSON, which is also YAML. Replaced in one step, and only when it changed.
 fn State.publish_routes(mut s: State, names: [str]) needs { std.sys.Fs, std.sys.Stdio } {
     if s.config.routes.len() == 0 { return }
     let routers: Vec<str> = []
     let services: Vec<str> = []
+    let door = false
     for name in names {
         let .Some(app) = s.apps.get_view(name) else { continue }
         if app.host == "" { continue }
@@ -328,12 +384,24 @@ fn State.publish_routes(mut s: State, names: [str]) needs { std.sys.Fs, std.sys.
             }
             if if settled { s.planned(name).contains(host) && s.runs(host, id) } else { any } { urls.push("{\"url\":${std.json.encode(h.url)}}") }
         }
-        if urls.len() == 0 { continue }
+        if urls.len() == 0 {
+            // Asleep, or waking up: requests go to where they are held, and from there to the host that starts it.
+            if !s.sleeps(name) { continue }
+            let homes = s.homes(name)
+            if homes.len() == 0 { continue }
+            let Option.Some(h) = s.hosts.get_view(homes[0]) else { continue }
+            door = true
+            routers.push("\"${name}\":{\"rule\":\"Host(`${app.host}`)\",\"service\":\"${name}\",\"middlewares\":[\"again\"]}")
+            services.push("\"${name}\":{\"failover\":{\"service\":\"wake.door\",\"fallback\":\"${name}.run\",\"errors\":{\"status\":[\"503\"],\"maxRequestBodyBytes\":${BODY}}}}")
+            services.push("\"${name}.run\":{\"loadBalancer\":{\"serversTransport\":\"quick\",\"servers\":[{\"url\":${std.json.encode(h.url)}}]}}")
+            continue
+        }
         routers.push("\"${name}\":{\"rule\":\"Host(`${app.host}`)\",\"service\":\"${name}\",\"middlewares\":[\"again\"]}")
         // With one copy there is nowhere else to go, and every check costs the proxy a little.
         let health = if urls.len() > 1 { "\"healthCheck\":${HEALTH}," } else { "" }
         services.push("\"${name}\":{\"loadBalancer\":{${health}\"serversTransport\":\"quick\",\"servers\":[${std.text.join(urls, ",")}]}}")
     }
+    if door { services.push("\"wake.door\":{\"loadBalancer\":{\"serversTransport\":\"quick\",\"servers\":[{\"url\":\"http://${s.config.wake}\"}]}}") }
     let all = if routers.len() == 0 { "{}\n" } else {
         "{\"http\":{\"serversTransports\":{\"quick\":{\"forwardingTimeouts\":{\"dialTimeout\":\"1s\"}}},\"middlewares\":{\"again\":{\"retry\":{\"attempts\":3}}},\"routers\":{${std.text.join(routers, ",")}},\"services\":{${std.text.join(services, ",")}}}}\n"
     }
@@ -361,13 +429,15 @@ fn State.joined(mut s: State, body: [u8], now: u64) needs { std.sys.Stdio } fail
     s.hosts.insert(id, Host { url: "http://${c.field("hostname")?.as_str()?}:${port}", seen: now, known: known, labels: labels })
 }
 
-fn State.status(mut s: State, host: str, body: [u8], now: u64) fails { std.json.Bad } {
+fn State.status(mut s: State, host: str, round: u64, body: [u8], now: u64) fails { std.json.Bad } {
     let Option.Some(h) = s.hosts.get_cloned(host) else { return }
     s.hosts.insert(host.clone(), Host { url: h.url, seen: now, known: true, labels: h.labels })
     let list = std.json.Cursor.new(body).field("workloads")?
     while list.next_elem()? is .Some(w) {
         let key = "${host}.${w.field("workloadId")?.as_str()?}"
         let state = w.field("workloadState")?.as_str()?
+        if s.stopping.contains(key) || (s.stopped.lookup(key) ?? 0) >= round { continue }
+        let _ = s.stopped.remove(key)
         if state == "WORKLOAD_STATE_NOT_FOUND" { let _ = s.states.remove(key) } else {
             // It arrived, so if it goes away it may be started again at once.
             let _ = s.started.remove(key)
@@ -460,10 +530,23 @@ fn State.heard(mut s: State, mut out: std.bytes.Bytes, buf: [u8], f: nats.Frame,
         let key = text(after(subject, placements))
         if removed { let _ = s.placed.remove(key) } else { s.placed.insert(key, text(body)) }
     }
+    if nats.starts(subject, 0, "$$KV.used.") {
+        let name = text(after(subject, "$$KV.used."))
+        // Another scheduler may have noted a later use.
+        if !removed && nats.number(body) > (s.used.lookup(name) ?? 0) { s.used.insert(name, nats.number(body)) }
+    }
     // A status line instead of a body means that nobody listens there.
     if nats.status(headers) != 0 && original.len == 0 { return }
     if nats.starts(subject, 0, "runtime.operator.heartbeat.") || nats.starts(subject, 0, "_INBOX.${s.id}.heartbeat") { s.joined(body, now)? }
-    if nats.starts(subject, 0, status) { s.status(text(after(subject, status)), body, now)? }
+    if nats.starts(subject, 0, status) { s.status(host_of(after(subject, status)), nats.number(id_of(after(subject, status))), body, now)? }
+    let stop = "_INBOX.${s.id}.stop."
+    if nats.starts(subject, 0, stop) {
+        // Whatever it says: if the stop failed, the next status shows it running again.
+        let key = text(after(subject, stop))
+        let _ = s.stopping.remove(key)
+        let _ = s.states.remove(key)
+        s.stopped.insert(key, s.round)
+    }
     if nats.starts(subject, 0, start) {
         let w = std.json.Cursor.new(body).field("workloadStatus")?
         let why = (w.opt_str("message")?) ?? ""
@@ -489,15 +572,19 @@ fn State.hello(mut s: State) -> std.bytes.Bytes {
     nats.subscribe(mut out, "$$KV.placements.>", "", 2)
     nats.subscribe(mut out, "runtime.operator.heartbeat.>", "", 3)
     nats.subscribe(mut out, "_INBOX.${s.id}.>", "", 4)
-    for name in ["apps", "placements"] {
+    nats.subscribe(mut out, "$$KV.used.>", "", 5)
+    for name in ["apps", "placements", "used"] {
         nats.publish(mut out, "$$JS.API.STREAM.CREATE.KV_${name}", "_INBOX.${s.id}.created.${name}", "", bucket(name))
         s.loading.insert(name.clone(), true)
     }
     out
 }
 
+/// Everything is loaded, and hosts had time to say what they run.
+fn State.ready(s: State, now: u64) -> bool { s.loading.len() == 0 && now - s.loaded >= 3 * TICK_NS }
+
 /// One connection's lifetime; returns whether to stop for good.
-fn State.session(mut s: State, fd: std.os.Fd, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
+fn State.session(mut s: State, fd: std.os.Fd, signals: std.sys.SignalWatcher, door: Option<std.os.Fd>, mut held: Vec<Conn>, mut fetch: Vec<Conn>) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
     std.sys.Net.send(fd, s.hello())?
     std.sys.Net.set_nonblocking(fd, true)?
     let buf = std.bytes.Bytes.new()
@@ -526,17 +613,23 @@ fn State.session(mut s: State, fd: std.os.Fd, signals: std.sys.SignalWatcher) ->
             }
         }
         let now = std.sys.Clock.now()
+        s.wall = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+        if door is .Some(listener) {
+            let out = std.bytes.Bytes.new()
+            s.attend_all(mut out, listener, mut held, now)
+            if s.ready(now) { s.count(mut out, mut fetch, now) }
+            if out.len() != 0 { std.sys.Net.send(fd, out)? }
+        }
         if std.sys.Signals.try_recv(signals)? is .Some(_) { return true }
         if now >= next {
             next = now + TICK_NS
             let out = std.bytes.Bytes.new()
             // Learn what is wanted and what runs before changing anything.
-            let loading = s.loading.len() != 0
-            if loading && now - s.loaded > HOST_TTL_NS {
+            if s.loading.len() != 0 && now - s.loaded > HOST_TTL_NS {
                 say("loading stands still")
                 return false
             }
-            if !loading && now - s.loaded >= 3 * TICK_NS { s.tick(mut out, now) } else { s.ask(mut out) }
+            if s.ready(now) { s.tick(mut out, now) } else { s.ask(mut out) }
             out.push_bytes("PING\r\n")
             std.sys.Net.send(fd, out)?
             if now - heard > HOST_TTL_NS { return false }
@@ -632,19 +725,27 @@ fn signed(key: str, file: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
 fn serve() needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let trusted = trust()?
     if trusted.len() == 0 { say("TRUST is not set: whoever can write to apps can run anything on the hosts") }
-    let config = Config { addr: env("NATS_ADDR", "127.0.0.1:4222"), token: env("NATS_TOKEN", ""), domain: env("DOMAIN", "localhost"), routes: env("ROUTES", ""), user: env("NATS_USER", ""), password: env("NATS_PASSWORD", ""), trusted: move trusted }
+    let config = Config { addr: env("NATS_ADDR", "127.0.0.1:4222"), token: env("NATS_TOKEN", ""), domain: env("DOMAIN", "localhost"), routes: env("ROUTES", ""), user: env("NATS_USER", ""), password: env("NATS_PASSWORD", ""), trusted: move trusted, wake: env("WAKE", ""), metrics: env("METRICS", "") }
+    if (config.wake == "") != (config.metrics == "") {
+        say("WAKE and METRICS only work together")
+        fail std.Malformed { at: 0 }
+    }
     let to = std.sys.SocketAddr.parse(config.addr)?
     let id = place.hex(std.crypto.sha256("${std.sys.Process.pid()} ${std.sys.Clock.now()} ${std.sys.Clock.wall()}"), 6)
     let signals = std.sys.Signals.open([.Int, .Term])?
+    let held: Vec<Conn> = Vec.new()
+    let fetch: Vec<Conn> = Vec.new()
+    let door = open_door(config.wake)
+    let shut = config.wake != "" && door is .None
     let routes = ""
-    let done = false
+    let done = shut
     while !done {
         // Everything is learned again after a gap: changes may have been missed.
-        let s = State { id: id.clone(), loading: Map.new(), loaded: 0, held: Map.new(), config: config.clone(), apps: Map.new(), refused: Map.new(), copies: Map.new(), plan: Map.new(), short: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), steady: Map.new(), routes: routes.clone() }
+        let s = State { id: id.clone(), loading: Map.new(), loaded: 0, held: Map.new(), config: config.clone(), apps: Map.new(), refused: Map.new(), copies: Map.new(), plan: Map.new(), short: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), stopping: Map.new(), round: 0, stopped: Map.new(), steady: Map.new(), shape: Map.new(), routes: routes.clone(), wall: 0, used: Map.new(), counts: Map.new(), counts_known: false, asked: 0, blinded: false }
         try {
             let fd = std.sys.Net.connect(to, .None)?
             say("scheduler ${id} joined ${config.addr}")
-            done = try { s.session(fd, signals)? } catch { std.sys.IoError { .. } => false }
+            done = try { s.session(fd, signals, door, mut held, mut fetch)? } catch { std.sys.IoError { .. } => false }
             std.sys.Net.close_quiet(move fd)
         } catch { std.sys.IoError { .. } => () }
         routes = s.routes
@@ -654,7 +755,11 @@ fn serve() needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.
             if (try std.sys.Signals.try_recv(signals)).ok() is .Some(.Some(_)) { done = true }
         }
     }
+    Vec.drain_with<Conn>(move held, { move c: Conn => hang_up(move c) })
+    Vec.drain_with<Conn>(move fetch, { move c: Conn => hang_up(move c) })
+    if move door is .Some(listener) { std.sys.Net.close_quiet(move listener) }
     std.sys.Signals.close(move signals)?
+    if shut { fail std.Malformed { at: 0 } }
 }
 
 fn named(id: str) -> Map<str, str> {
@@ -664,8 +769,8 @@ fn named(id: str) -> Map<str, str> {
 }
 
 fn sample(copies: u64) -> State {
-    let config = Config { addr: "", token: "", domain: "test", routes: "", user: "", password: "", trusted: [] }
-    let s = State { id: "me", loading: Map.new(), loaded: 0, held: Map.new(), config: config, apps: Map.new(), refused: Map.new(), copies: Map.new(), plan: Map.new(), short: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), steady: Map.new(), routes: "" }
+    let config = Config { addr: "", token: "", domain: "test", routes: "", user: "", password: "", trusted: [], wake: "", metrics: "" }
+    let s = State { id: "me", loading: Map.new(), loaded: 0, held: Map.new(), config: config, apps: Map.new(), refused: Map.new(), copies: Map.new(), plan: Map.new(), short: Map.new(), hosts: Map.new(), placed: Map.new(), states: Map.new(), started: Map.new(), pending: Map.new(), stopping: Map.new(), round: 0, stopped: Map.new(), steady: Map.new(), shape: Map.new(), routes: "", wall: 0, used: Map.new(), counts: Map.new(), counts_known: false, asked: 0, blinded: false }
     s.add("app", "1", copies)
     for id in ["h1", "h2", "h3"] { s.hosts.insert(id.clone(), Host { url: "http://${id}:80", seen: 0, known: true, labels: named(id) }) }
     s
@@ -716,6 +821,21 @@ test "zero copies stops an app, and an unheard host gets nothing" {
         for i in 0..4 { s.tick(mut out, i) }
         assert count(out, ".workload.stop ") == 1 && count(out, ".workload.start ") == 0
 
+        // After a long run too, the proxy gets time to follow before a copy it used is stopped.
+        let less = sample(3)
+        for id in ["h1", "h2", "h3"] {
+            less.placed.insert("${id}.${less.wanted("app")}", "")
+            less.states.insert("${id}.${less.wanted("app")}", true)
+        }
+        let quiet = std.bytes.Bytes.new()
+        for i in 0..9 { less.tick(mut quiet, i) }
+        less.stored("app.copies", "1", false)
+        less.add("app", "1", 1)
+        for i in 9..12 { less.tick(mut quiet, i) }
+        assert count(quiet, ".workload.stop ") == 0
+        less.tick(mut quiet, 12)
+        assert count(quiet, ".workload.stop ") == 2
+
         let t = sample(3)
         t.hosts.insert("h2", Host { url: "", seen: 0, known: false, labels: Map.new() })
         let more = std.bytes.Bytes.new()
@@ -725,7 +845,7 @@ test "zero copies stops an app, and an unheard host gets nothing" {
         t.tick(mut more, 1)
         assert count(more, ".workload.start ") == 2
         for state in ["RUNNING", "NOT_FOUND"] {
-            try { t.status("h1", "{\"workloads\":[{\"workloadId\":\"${t.wanted("app")}\",\"workloadState\":\"WORKLOAD_STATE_${state}\"}]}", 1)? } catch { std.json.Bad { .. } => assert false }
+            try { t.status("h1", 1, "{\"workloads\":[{\"workloadId\":\"${t.wanted("app")}\",\"workloadState\":\"WORKLOAD_STATE_${state}\"}]}", 1)? } catch { std.json.Bad { .. } => assert false }
         }
         t.tick(mut more, 2)
         assert count(more, ".workload.start ") == 3
@@ -844,7 +964,16 @@ test "a bucket is loaded in parts, and only the newest file of an app counts" {
         s.told(mut out, "_INBOX.me.load.placements", " 413 Too Many Results", "")
         assert s.loading.contains("placements")
         s.told(mut out, "_INBOX.me.load.placements", " 404 Message Not Found", "")
+        s.told(mut out, "_INBOX.me.load.used", " 404 Message Not Found", "")
         assert s.loading.len() == 0
+        // A status from before a stop says nothing about after it.
+        let old = "{\"workloads\":[{\"workloadId\":\"a-123456789012\",\"workloadState\":\"WORKLOAD_STATE_RUNNING\"}]}"
+        s.round = 5
+        s.told(mut out, "_INBOX.me.stop.h1.a-123456789012", "", "{}")
+        s.told(mut out, "_INBOX.me.status.h1.5", "", old)
+        assert !s.runs("h1", "a-123456789012")
+        s.told(mut out, "_INBOX.me.status.h1.6", "", old)
+        assert s.runs("h1", "a-123456789012")
         // A dead host's missing answer is not part of a load, though it has the same header.
         s.loaded = 7
         s.told(mut out, "_INBOX.me.status.h1", " 503\r\nNats-Subject: runtime.host.h1.workload.status.batch", "")

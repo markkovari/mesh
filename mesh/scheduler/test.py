@@ -1,5 +1,7 @@
-"""End-to-end test of the scheduler and its app files, with real hosts. Needs the same as bench.py: python3 mesh/scheduler/test.py"""
-import json, pathlib, signal, subprocess, sys, time, urllib.request
+"""End-to-end test of the scheduler and its app files, with real hosts. Needs the same as bench.py: python3 mesh/scheduler/test.py
+
+The part about sleeping apps can run next to the rest: PORTS=100 python3 mesh/scheduler/test.py sleep"""
+import concurrent.futures, json, os, pathlib, signal, subprocess, sys, time, urllib.error, urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import bench
 from bench import REGISTRY, ROOT, app, code, put, routed, running, until
@@ -30,6 +32,18 @@ def text(name, path):
     return urllib.request.urlopen(urllib.request.Request(f"http://{bench.WEB}{path}", headers={"Host": f"{name}.localhost"}), timeout=5).read().decode()
 
 
+def call(name, path, body=None):
+    """The status and body of a GET, or of a PUT when there is a body."""
+    r = urllib.request.Request(f"http://{bench.WEB}{path}", headers={"Host": f"{name}.localhost"}, data=body, method="PUT" if body else "GET")
+    try:
+        with urllib.request.urlopen(r, timeout=35) as a:
+            return a.status, a.read()
+    except urllib.error.HTTPError as e:
+        return e.code, b""
+    except OSError:
+        return 0, b""
+
+
 def ids(name):
     return sorted(k for k in bench.placements() if k.split(".", 1)[1][:-13] == name)
 
@@ -55,8 +69,41 @@ def denied(user, subject, reply="", body="{}"):
     return b"Permissions Violation" in seen
 
 
-bench.up()
-try:
+def sleeping():
+    bench.push("blood:1", ROOT / "build/kv_blood.wasm")
+    sleepy = lambda idle=10, **more: put([("sleepy", app("blood:1", copies={"min": 0, "max": 1}, idleSeconds=idle, **more))])
+    asleep = lambda: not ids("sleepy") and "sleepy" not in routed()
+    sleepy()
+    time.sleep(3)
+    check("an app that may sleep does not start by itself", asleep())
+    body = os.urandom(300_000)
+    start = time.time()
+    check("a request wakes it and arrives whole", call("sleepy", "/big", body)[0] in (200, 201, 204))
+    print(f"     after {time.time() - start:.2f} s")
+    check("its answer comes back", call("sleepy", "/big") == (200, body))
+    end, good = time.time() + 28, True
+    while time.time() < end:
+        good = good and call("sleepy", "/big")[0] == 200 and bool(ids("sleepy"))
+        time.sleep(1)
+    check("it stays awake while it is used", good)
+    soon("and sleeps again when it is not", asleep, 40)
+    before = (bench.work / "scheduler.log").read_text().count("start sleepy")
+    with concurrent.futures.ThreadPoolExecutor(100) as pool:
+        got = list(pool.map(lambda _: call("sleepy", "/big") == (200, body), range(100)))
+    check("100 requests at once wake it once", all(got) and (bench.work / "scheduler.log").read_text().count("start sleepy") == before + 1)
+    running["traefik"].send_signal(signal.SIGSTOP)
+    steadily("nothing falls asleep while requests cannot be counted", lambda: bool(ids("sleepy")), 30)
+    running["traefik"].send_signal(signal.SIGCONT)
+    soon("but it does after that", asleep, 40)
+    restart_scheduler()
+    check("a request that comes while the scheduler starts waits", until("the door", lambda: call("sleepy", "/big") == (200, body), 10) is not None)
+    soon("it sleeps once more", asleep, 40)
+    put([("sleepy.copies", "0")])
+    soon("0 copies turns it off for good", lambda: call("sleepy", "/big")[0] == 404)
+    put([("sleepy", None), ("sleepy.copies", None)])
+
+
+def everything_else():
     bench.push("probe:1", ROOT / "build/probe.wasm")
     bench.push("blood:1", ROOT / "build/kv_blood.wasm")
     http = ["http"]
@@ -187,6 +234,11 @@ try:
     put([(name, None) for name in idle + ["last"]])
     put([("other", None), ("aaa", None), ("probe", None), ("placed", None), ("pair", None)])
     soon("removed apps are gone", lambda: not bench.placements() and not routed(), 20)
+
+
+bench.up()
+try:
+    sleeping() if "sleep" in sys.argv else everything_else()
 finally:
     print((bench.work / "scheduler.log").read_text().count("refused"), "refusals logged")
     bench.down()

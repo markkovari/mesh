@@ -9,7 +9,9 @@ import csv, hashlib, json, os, pathlib, signal, socket, statistics, subprocess, 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 WASH, TRAEFIK = os.environ.get("WASH", "wash"), os.environ.get("TRAEFIK", "traefik")
-NATS, MONITOR, WEB, REGISTRY = 14270, 14271, "127.0.0.1:18080", "127.0.0.1:18056"
+PORTS = int(os.environ.get("PORTS", "0"))  # added to every port, to run two at once
+NATS, MONITOR = 14270 + PORTS, 14271 + PORTS
+WEB, REGISTRY, WAKE, METRICS = (f"127.0.0.1:{port + PORTS}" for port in (18080, 18056, 18081, 18082))
 work = pathlib.Path(tempfile.mkdtemp(prefix="sched-bench-"))
 routes = work / "routes/apps.yaml"
 running, hosts = {}, {}
@@ -26,24 +28,25 @@ def host(n):
     home.mkdir(exist_ok=True)
     url = f"nats://127.0.0.1:{NATS}"
     spawn(f"host{n}", WASH, "host", "--non-interactive", "--host-id", f"host{n}", "--host-name", "127.0.0.1", "--host-group", f"group{n}", "--environment", "test", "--user-config", work / "host.yaml",
-          "--http-addr", f"127.0.0.1:1809{n}", "--allow-insecure-registries", "--allow-host-loopback", "--scheduler-nats-url", url, "--scheduler-nats-user", "host", "--scheduler-nats-password-file", work / "host.password", "--data-nats-url", url, HOME=str(home))
+          "--http-addr", f"127.0.0.1:{18090 + PORTS + n}", "--allow-insecure-registries", "--allow-host-loopback", "--scheduler-nats-url", url, "--scheduler-nats-user", "host", "--scheduler-nats-password-file", work / "host.password", "--data-nats-url", url, HOME=str(home))
 
 
 def scheduler(**env):
-    spawn("scheduler", ROOT / "build/scheduler", NATS_ADDR=f"127.0.0.1:{NATS}", NATS_USER="scheduler", NATS_PASSWORD=password("scheduler"), ROUTES=str(routes), **env)
+    spawn("scheduler", ROOT / "build/scheduler", NATS_ADDR=f"127.0.0.1:{NATS}", NATS_USER="scheduler", NATS_PASSWORD=password("scheduler"), **dict(dict(ROUTES=str(routes), WAKE=WAKE, METRICS=METRICS), **env))
 
 
 def up():
     (work / "routes").mkdir()
     config = (ROOT / "mesh/scheduler/host.yaml").read_text().replace("4222", str(NATS))
     (work / "host.yaml").write_text(config)
-    subprocess.run(["docker", "run", "-d", "--rm", "--name", "sched-bench-registry", "-p", f"{REGISTRY}:5000", "registry:2"], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["docker", "run", "-d", "--rm", "--name", f"sched-bench-registry-{PORTS}", "-p", f"{REGISTRY}:5000", "registry:2"], check=True, stdout=subprocess.DEVNULL)
     (work / "host.password").write_text(password("host"))
     spawn("nats", "nats-server", "-c", ROOT / "mesh/scheduler/nats.conf", "-a", "127.0.0.1", "-p", NATS, "-m", MONITOR, "-sd", work / "js",
           **{f"{u.upper()}_PASSWORD": password(u) for u in ("deployer", "scheduler", "host", "operator", "apps")})
     time.sleep(1.5)
     subprocess.run(["nats", "-s", f"127.0.0.1:{NATS}", "kv", "add", "bench"], check=True, stdout=subprocess.DEVNULL)
-    spawn("traefik", TRAEFIK, f"--entrypoints.web.address={WEB}", f"--providers.file.directory={work}/routes", "--providers.providersThrottleDuration=100ms", "--log.level=ERROR")
+    spawn("traefik", TRAEFIK, f"--entrypoints.web.address={WEB}", f"--providers.file.directory={work}/routes", "--providers.providersThrottleDuration=100ms", "--log.level=ERROR",
+          f"--entrypoints.metrics.address={METRICS}", "--metrics.prometheus.entrypoint=metrics")
     scheduler()
     time.sleep(1.5)
     for n in (1, 2, 3):
@@ -58,7 +61,7 @@ def down():
             running[name].wait(15)
         except subprocess.TimeoutExpired:
             running[name].kill()
-    subprocess.run(["docker", "rm", "-f", "sched-bench-registry"], stdout=subprocess.DEVNULL)
+    subprocess.run(["docker", "rm", "-f", f"sched-bench-registry-{PORTS}"], stdout=subprocess.DEVNULL)
     print(f"logs in {work}")
 
 
@@ -99,7 +102,7 @@ def routed():
         services = json.loads(routes.read_text()).get("http", {}).get("services", {})
     except (FileNotFoundError, ValueError):
         return {}
-    return {name: [u["url"] for u in s["loadBalancer"]["servers"]] for name, s in services.items()}
+    return {name: [u["url"] for u in s["loadBalancer"]["servers"]] for name, s in services.items() if "loadBalancer" in s and "." not in name}
 
 
 def until(what, test, limit=90):
@@ -163,12 +166,12 @@ def bench_scheduler(counts):
         put([(f"one{i}", None) for i in range(5)])
         until("one removed", lambda: len(routed()) == n)
         time.sleep(4)
-        moved = sum("http://127.0.0.1:18093" in urls for urls in routed().values())
+        moved = sum(f"http://127.0.0.1:{18093 + PORTS}" in urls for urls in routed().values())
         running["host3"].kill()
         running["host3"].wait()
-        failover = until("failover", lambda: len(r := routed()) == n and not any("http://127.0.0.1:18093" in urls for urls in r.values()))
+        failover = until("failover", lambda: len(r := routed()) == n and not any(f"http://127.0.0.1:{18093 + PORTS}" in urls for urls in r.values()))
         host(3)
-        back = until("rebalance", lambda: sum("http://127.0.0.1:18093" in u and len(u) == 1 for u in routed().values()) == moved)
+        back = until("rebalance", lambda: sum(f"http://127.0.0.1:{18093 + PORTS}" in u and len(u) == 1 for u in routed().values()) == moved)
         time.sleep(4)
         print(f"{n} apps: {show(deploy)} to deploy the last {n - (counts[counts.index(n) - 1] if counts.index(n) else 0)}; one more app answers after "
               f"{statistics.median(ones):.2f}s (max {max(ones):.2f}); host lost with {moved} apps, rerouted after {show(failover)}, back in place after {show(back)}; "

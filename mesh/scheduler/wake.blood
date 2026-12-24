@@ -1,0 +1,279 @@
+/// Scale to zero, for apps with idleSeconds in their file.
+///
+/// The proxy sends requests for a sleeping app to WAKE. They are held there until the app runs, and then answered with
+/// 503, which makes the proxy send the same request on to the app (its `failover` service). So no traffic passes here.
+/// METRICS is where the proxy counts requests. An app that had none for long enough sleeps again. Each use is kept in the
+/// bucket `used`, in seconds since 1970, so that all schedulers agree; their clocks must agree to within a few seconds.
+///
+/// A request is only counted once it is answered, so idleSeconds must be longer than an app's longest request.
+namespace scheduler
+
+const SECOND: u64 = 1_000_000_000
+/// How often requests are counted.
+const COUNT_NS: u64 = 5_000_000_000
+/// Added to idleSeconds: a use may be this old before it is known.
+const UNCOUNTED: u64 = 12
+/// How long a request waits for its app.
+const PATIENCE_NS: u64 = 30_000_000_000
+/// Requests held at once; more wait to be accepted.
+const HELD: u64 = 500
+const HEAD_MAX: u64 = 65536
+
+/// A held request, or the one that fetches the proxy's counts.
+linear struct Conn {
+    fd: std.os.Fd,
+    head: std.bytes.Bytes,
+    /// The host name it asks for, once its head is complete.
+    host: str,
+    since: u64,
+    /// When it was answered; it stays open a little for what the proxy is still sending.
+    answered: u64,
+}
+
+/// Listens where the proxy sends requests for sleeping apps.
+fn open_door(addr: str) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Stdio } {
+    if addr == "" { return .None }
+    try {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.parse(addr)?, std.sys.ListenOptions {})?
+        if (try std.sys.Net.set_nonblocking(fd, true)) is .Ok(_) { return .Some(move fd) }
+        std.sys.Net.close_quiet(move fd)
+    } catch { _ => () }
+    say("cannot listen on WAKE=${addr}")
+    .None
+}
+
+fn hang_up(move c: Conn) needs { std.sys.Net } {
+    let Conn { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn take(mut from: Vec<Conn>) -> Option<Conn> { try { .Some(from.pop()?) } catch { std.NotFound { .. } => .None } }
+
+/// The host name in a request's head, without a port; nothing until the head is complete.
+fn host_in(head: [u8]) -> str {
+    let end = head.find(0, head.len, "\r\n\r\n")
+    if end >= head.len { return "" }
+    let low = std.bytes.Bytes.new()
+    for b in head[0..end + 2] { low.push_byte(std.text.ascii_lower(b)) }
+    let all = low.view_of()
+    let at = all.find(0, all.len, "\r\nhost:")
+    if at >= all.len { return "?" }
+    let from = at + 7
+    while all[from] == ' ' { from += 1 }
+    let to = from
+    while all[to] != '\r' && all[to] != ':' && all[to] != ' ' { to += 1 }
+    if to == from { "?" } else { text(all[from..to]) }
+}
+
+/// Each app's request counts in Traefik's metrics, as one text: only whether it changed matters.
+fn counts(page: [u8]) -> Map<str, str> {
+    let to: Map<str, str> = Map.new()
+    let at: u64 = 0
+    while at < page.len {
+        let end = page.find_byte(at, page.len, '\n')
+        let line = page[at..end]
+        at = end + 1
+        if !nats.starts(line, 0, "traefik_service_requests_total{") { continue }
+        let label = line.find(0, line.len, "service=\"")
+        if label >= line.len { continue }
+        let from = label + 9
+        let service = line[from..line.find_byte(from, line.len, '@')]
+        let name = if service.len > 4 && text(service[service.len - 4..service.len]) == ".run" { text(service[0..service.len - 4]) } else { text(service) }
+        to.insert(name.clone(), "${to.lookup(name) ?? ""}${text(line)}")
+    }
+    to
+}
+
+/// Whether an app may sleep at all. Not one that somebody set to 0 copies: that is off, and stays off.
+fn State.sleeps(s: State, name: str) -> bool {
+    let .Some(app) = s.apps.get_view(name) else { return false }
+    app.idle != 0 && s.config.wake != "" && (s.copies.lookup(name) ?? 1) != 0
+}
+
+fn State.asleep(s: State, name: str) -> bool {
+    let .Some(app) = s.apps.get_view(name) else { return false }
+    s.sleeps(name) && s.wall >= (s.used.lookup(name) ?? 0) + app.idle + UNCOUNTED
+}
+
+/// Notes a use, at most once a second.
+fn State.note(mut s: State, mut out: std.bytes.Bytes, name: str) {
+    if (s.used.lookup(name) ?? 0) >= s.wall { return }
+    s.used.insert(name.clone(), s.wall)
+    nats.publish(mut out, "$$KV.used.${name}", "", "", "${s.wall}")
+}
+
+/// What to answer a request for an app: nothing yet, or 503 once it can take it.
+fn State.wake(mut s: State, mut out: std.bytes.Bytes, name: str, now: u64) -> u64 needs { std.sys.Stdio } {
+    if !s.sleeps(name) { return 503 }
+    if s.asleep(name) { say("waking ${name}") }
+    s.note(mut out, name)
+    let homes = s.homes(name)
+    // The proxy sends it to the first one.
+    if homes.len() != 0 && s.runs(homes[0], s.wanted(name)) { return 503 }
+    s.plan.insert(name.clone(), move homes)
+    let owed = s.owed()
+    s.launch(mut out, name, now, mut owed)
+    0
+}
+
+/// Reads what came in and answers when it is time. Returns whether to keep the connection.
+fn State.attend(mut s: State, mut out: std.bytes.Bytes, mut c: Conn, now: u64) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..64 {
+        let got: u64 = try { std.sys.Net.recv(c.fd, mut buf)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => break
+            std.sys.IoError { .. } => return false
+        }
+        if got == 0 { return false }
+        // The body is dropped: the proxy has kept it.
+        if c.host == "" {
+            c.head.push_bytes(buf.view_of())
+            let host = host_in(c.head.view_of())
+            if host == "" && c.head.len() > HEAD_MAX { return false }
+            if host != "" { c.host = host }
+        }
+        buf.clear()
+    }
+    if c.answered != 0 { return now - c.answered < 5 * SECOND }
+    if c.host == "" { return now - c.since < 5 * SECOND }
+    let status: u64 = 0
+    if s.ready(now) {
+        let name = s.app_at(c.host)
+        status = if name == "" { 404 } else { s.wake(mut out, name, now) }
+    }
+    if status == 0 && now - c.since > PATIENCE_NS { status = 504 }
+    if status == 0 { return true }
+    c.answered = now
+    try {
+        std.sys.Net.send(c.fd, "HTTP/1.1 ${status} \r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n")?
+        std.sys.Net.shutdown_write(c.fd)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn State.app_at(s: State, host: str) -> str {
+    for name in s.apps.keys_view() { if s.apps.get_view(name) is .Some(app) && app.host == host { return name.clone() } }
+    ""
+}
+
+fn State.attend_all(mut s: State, mut out: std.bytes.Bytes, door: std.os.Fd, mut held: Vec<Conn>, now: u64) needs { std.sys.Net, std.sys.Stdio } {
+    while held.len() < HELD {
+        let fd = try { std.sys.Net.accept_nonblocking(door)? } catch { std.sys.IoError { .. } => break }
+        held.push(Conn { fd: move fd, head: std.bytes.Bytes.new(), host: "", since: now, answered: 0 })
+    }
+    let kept: Vec<Conn> = Vec.new()
+    while take(mut held) is .Some(c) { if s.attend(mut out, mut c, now) { kept.push(move c) } else { hang_up(move c) } }
+    Vec.drain_with<Conn>(move kept, { move c: Conn => held.push(move c) })
+}
+
+/// Not knowing counts as use, so that nothing falls asleep unseen.
+fn State.blind(mut s: State, mut out: std.bytes.Bytes) needs { std.sys.Stdio } {
+    if !s.blinded { say("cannot count requests at ${s.config.metrics}: nothing falls asleep") }
+    s.blinded = true
+    let names: Vec<str> = []
+    for name in s.apps.keys_view() { if s.sleeps(name) && !s.asleep(name) { names.push(name.clone()) } }
+    for name in names { s.note(mut out, name) }
+}
+
+fn State.counted(mut s: State, mut out: std.bytes.Bytes, page: [u8]) needs { std.sys.Stdio } {
+    if !nats.starts(page, 0, "HTTP/1.0 200") && !nats.starts(page, 0, "HTTP/1.1 200") || page[page.len - 1] != '\n' {
+        s.blind(mut out)
+        return
+    }
+    s.blinded = false
+    let seen = counts(page)
+    for name in seen.keys_view() {
+        let new = seen.lookup(name) ?? ""
+        if s.counts_known && s.sleeps(name) && (s.counts.lookup(name) ?? "") != new { s.note(mut out, name) }
+        s.counts.insert(name.clone(), new)
+    }
+    s.counts_known = true
+}
+
+/// Fetches the counts, a little at a time. `fetch` has the connection while there is one.
+fn State.count(mut s: State, mut out: std.bytes.Bytes, mut fetch: Vec<Conn>, now: u64) needs { std.sys.Net, std.sys.Stdio } {
+    let .Some(c) = take(mut fetch) else {
+        if now - s.asked < COUNT_NS { return }
+        s.asked = now
+        try {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.parse(s.config.metrics)?, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+            let fresh = Conn { fd: move fd, head: std.bytes.Bytes.new(), host: "", since: now, answered: 0 }
+            let sent = try {
+                std.sys.Net.send(fresh.fd, "GET /metrics HTTP/1.0\r\nHost: metrics\r\n\r\n")?
+                std.sys.Net.set_nonblocking(fresh.fd, true)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if sent { fetch.push(move fresh) } else {
+                hang_up(move fresh)
+                s.blind(mut out)
+            }
+        } catch { _ => s.blind(mut out) }
+        return
+    }
+    loop {
+        let got: u64 = try { std.sys.Net.recv(c.fd, mut c.head)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if now - c.since < COUNT_NS {
+                    fetch.push(move c)
+                    return
+                }
+                c.head.clear()
+                0
+            }
+            std.sys.IoError { .. } => {
+                c.head.clear()
+                0
+            }
+        }
+        if got == 0 { break }
+    }
+    s.counted(mut out, c.head.view_of())
+    hang_up(move c)
+}
+
+test "the host of a request" {
+    assert host_in("GET / HTTP/1.1\r\nHost: a.test\r\n") == ""
+    assert host_in("GET / HTTP/1.1\r\nHost: a.test\r\n\r\n") == "a.test"
+    assert host_in("GET / HTTP/1.1\r\nX: 1\r\nhOsT:A.test:80\r\n\r\nbody") == "a.test"
+    assert host_in("GET / HTTP/1.0\r\n\r\n") == "?" && host_in("GET / HTTP/1.1\r\nHost:\r\n\r\n") == "?"
+}
+
+test "an app sleeps when idle, and one request wakes it" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let s = sample(1)
+        s.config.wake = "w"
+        s.stored("app", "{\"image\":\"1\",\"copies\":{\"min\":0,\"max\":1},\"idleSeconds\":60}", false)
+        s.wall = 1000
+        let out = std.bytes.Bytes.new()
+        s.tick(mut out, 0)
+        assert count(out, ".workload.start ") == 0
+        assert s.wake(mut out, "app", 1) == 0 && s.wake(mut out, "app", 2) == 0
+        assert count(out, ".workload.start ") == 1 && count(out, "$$KV.used.app ") == 1
+        let key = "${s.homes("app")[0]}.${s.wanted("app")}"
+        s.placed.insert(key.clone(), "")
+        s.states.insert(key, true)
+        assert s.wake(mut out, "app", 3) == 503
+        // Requests that were counted keep it awake; the same count again does not.
+        let page = "HTTP/1.0 200 OK\r\n\r\ntraefik_service_requests_total{code=\"200\",service=\"app@file\"} "
+        s.counted(mut out, "${page}1\n")
+        s.wall = 1060
+        s.counted(mut out, "${page}2\n")
+        s.wall = 1131
+        s.counted(mut out, "${page}2\n")
+        for i in 4..10 { s.tick(mut out, i) }
+        assert count(out, ".workload.stop ") == 0
+        // A count that cannot be read counts as use.
+        s.counted(mut out, "")
+        s.wall = 1202
+        s.tick(mut out, 10)
+        assert !s.asleep("app")
+        s.wall = 1203
+        for i in 11..16 { s.tick(mut out, i) }
+        assert s.asleep("app") && count(out, ".workload.stop ") > 0
+        // What is being stopped takes no more requests.
+        assert s.wake(mut out, "app", 16) == 0
+        // Off is not asleep.
+        s.stored("app.copies", "0", false)
+        assert !s.sleeps("app")
+    }
+}

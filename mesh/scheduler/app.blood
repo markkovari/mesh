@@ -3,6 +3,8 @@
 ///   {
 ///     "image": "registry/kv/blood@sha256:..",       required; anything else is optional
 ///     "copies": 2,                                   or { "min": 0, "max": 5 }; default 1
+///     "idleSeconds": 300,                            needs min 0: stops after this long without a request, and the next
+///                                                    one starts it; longer than the longest request
 ///     "host": "blood.example.com",                   default NAME.DOMAIN
 ///     "interfaces": ["http", "keyvalue"],            default ["http"]
 ///     "environment": { "GREETING": "hello" },        not for secrets: it is stored as it is
@@ -23,6 +25,8 @@ pub struct App {
     pub image: str,
     pub min: u64,
     pub max: u64,
+    /// 0 when it never sleeps.
+    pub idle: u64,
     /// Empty when the app takes no HTTP.
     pub host: str,
     pub selector: Vec<Match>,
@@ -71,6 +75,7 @@ pub fn App.parse(name: str, domain: str, trusted: Vec<str>, value: [u8]) -> App 
     let image = ""
     let min: u64 = 1
     let max: u64 = 1
+    let idle: u64 = 0
     let host = "${name}.${domain}"
     let interfaces: Vec<str> = ["http"]
     let environment: Vec<str> = []
@@ -100,6 +105,10 @@ pub fn App.parse(name: str, domain: str, trusted: Vec<str>, value: [u8]) -> App 
                     min = v.as_u64()?
                     max = min
                 }
+            }
+            "idleSeconds" => {
+                idle = v.as_u64()?
+                if idle < 10 || idle > 31536000 { fail Wrong { why: "idleSeconds must be from 10 to a year" } }
             }
             "host" => { host = v.as_str()? }
             "interfaces" => { interfaces = strings(v)? }
@@ -133,10 +142,11 @@ pub fn App.parse(name: str, domain: str, trusted: Vec<str>, value: [u8]) -> App 
             other => { fail Wrong { why: "unknown interface ${other}" } }
         }
     }
+    if idle != 0 && (min != 0 || max == 0 || !http) { fail Wrong { why: "idleSeconds needs copies with min 0 and max 1 or more, and http" } }
     let resources = "{\"environment\":{${std.text.join(environment, ",")}},\"allowedHosts\":${std.json.encode(allowed)}}"
     let body = "{\"namespace\":\"default\",\"name\":\"${name}\",\"witWorld\":{\"components\":[{\"name\":\"${name}\",\"image\":${std.json.encode(image)},\"localResources\":${resources}}],\"hostInterfaces\":[${std.text.join(links, ",")}]}}"
     let id = "${name}-${place.hex(std.crypto.sha256(body), 6)}"
-    App { image: image, min: min, max: max, host: if http { host } else { "" }, selector: selector, prefer: prefer, body: body, id: id, source: text(value) }
+    App { image: image, min: min, max: max, idle: idle, host: if http { host } else { "" }, selector: selector, prefer: prefer, body: body, id: id, source: text(value) }
 }
 
 /// Why a file is refused, or nothing.
@@ -173,7 +183,8 @@ test "a full file, and the smallest one" {
 test "what is not understood is refused" {
     for file in ["", "i:1", "[]", "{}", "{\"image\":1}", "{\"image\":\"i\",\"allowedHost\":[]}", "{\"image\":\"i\",\"copies\":{\"min\":2,\"max\":1}}", "{\"image\":\"i\",\"copies\":{\"max\":1}}",
         "{\"image\":\"i\",\"copies\":-1}", "{\"image\":\"i\",\"host\":\"a`) || Host(`b\"}", "{\"image\":\"i\",\"interfaces\":[\"filesystem\"]}", "{\"image\":\"i\",\"environment\":{\"K\":1}}", "{\"image\":\"i\"} x",
-        "{\"image\":\"i\",\"hostSelector\":{\"hostgroups\":\"g\"}}", "{\"image\":\"i\",\"prefer\":[{}]}"] {
+        "{\"image\":\"i\",\"hostSelector\":{\"hostgroups\":\"g\"}}", "{\"image\":\"i\",\"prefer\":[{}]}", "{\"image\":\"i\",\"idleSeconds\":60}",
+        "{\"image\":\"i\",\"copies\":{\"min\":0,\"max\":1},\"idleSeconds\":1}", "{\"image\":\"i\",\"copies\":{\"min\":0,\"max\":1},\"idleSeconds\":60,\"interfaces\":[]}"] {
         assert App.problem("a", "test", [], file) != ""
     }
 }
