@@ -2,6 +2,8 @@
 ///
 ///   nats kv put apps NAME < NAME.json      deploy or update; the file is described in app.blood
 ///   nats kv del apps NAME                  remove
+///   nats kv history apps NAME              the last 10 files
+///   nats kv revert apps NAME REVISION      roll back to one of them
 ///   nats kv put apps NAME.copies 2         copies for now, for an autoscaler: kept within the file's min and max
 ///   scheduler check NAME.json ..           whether files would be accepted, for CI
 ///
@@ -352,7 +354,7 @@ fn State.heard(mut s: State, buf: [u8], f: nats.Frame, now: u64) needs { std.sys
 }
 
 fn bucket(name: str) -> str {
-    "{\"name\":\"KV_${name}\",\"subjects\":[\"$$KV.${name}.>\"],\"max_msgs_per_subject\":1,\"allow_direct\":true,\"allow_rollup_hdrs\":true,\"deny_delete\":true,\"discard\":\"new\",\"storage\":\"file\",\"num_replicas\":1}"
+    "{\"name\":\"KV_${name}\",\"subjects\":[\"$$KV.${name}.>\"],\"max_msgs_per_subject\":${if name == "apps" { "10" } else { "1" }},\"allow_direct\":true,\"allow_rollup_hdrs\":true,\"deny_delete\":true,\"discard\":\"new\",\"storage\":\"file\",\"num_replicas\":1}"
 }
 
 /// Follow changes first, then load what is there, so nothing falls in between. Creating a bucket again is harmless.
