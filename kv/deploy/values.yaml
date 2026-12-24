@@ -1,0 +1,22 @@
+# wasmCloud runtime-operator chart: two hosts; Traefik ingress routes to them, so no gateway.
+gateway:
+  enabled: false
+runtime:
+  hostGroups:
+    - name: default
+      replicas: 2
+      http:
+        enabled: true
+        port: 80
+      # The cluster-local registry speaks plain HTTP. Drop this with a TLS registry.
+      extraArgs: ["--allow-insecure-registries"]
+      # The hosts own the backend address; a workload that sets `url` itself is refused.
+      plugins:
+        - id: wasmcloud-keyvalue-multiplexed
+          config: { backend: nats, url: "nats://kv-nats.kv.svc.cluster.local:4222" }
+          allowedHosts: [kv-nats.kv.svc.cluster.local:4222]
+          allowedIpNameLookups: [kv-nats.kv.svc.cluster.local]
+      resources:
+        requests: { cpu: 250m, memory: 256Mi }
+        limits: { memory: 1Gi }
+        defaultHeapMemory: 128MiB # per component instance

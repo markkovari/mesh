@@ -1,0 +1,61 @@
+# The application's NATS, apart from the one wasmCloud schedules with.
+# No login: wasmCloud 2.14's KV plugin cannot send one (async-nats ignores credentials in the URL), so the
+# NetworkPolicy is what keeps other pods out. It needs a CNI that enforces policies, as k3s does.
+# shortcut: one replica, so a node loss takes KV down; use the official NATS chart with 3 replicas on a multi-node cluster.
+apiVersion: v1
+kind: Service
+metadata: { name: kv-nats }
+spec:
+  clusterIP: None
+  selector: { app: kv-nats }
+  ports: [{ name: client, port: 4222 }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: kv-nats }
+spec:
+  serviceName: kv-nats
+  selector: { matchLabels: { app: kv-nats } }
+  template:
+    metadata: { labels: { app: kv-nats } }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000 }
+      containers:
+        - name: nats
+          image: nats:2.12.15-alpine
+          args: [-js, -sd, /data, -m, "8222"]
+          securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+          ports: [{ containerPort: 4222 }]
+          readinessProbe: { httpGet: { path: /healthz, port: 8222 }, periodSeconds: 2 }
+          resources: { requests: { cpu: 100m, memory: 64Mi }, limits: { memory: 256Mi } }
+          volumeMounts: [{ name: data, mountPath: /data }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 1Gi } } }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: kv-nats }
+spec:
+  podSelector: { matchLabels: { app: kv-nats } }
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{ port: 4222 }]
+      from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: wasmcloud } }
+          podSelector: { matchLabels: { wasmcloud.com/name: hostgroup } }
+        - podSelector: { matchLabels: { job-name: kv-bucket } }
+---
+apiVersion: batch/v1
+kind: Job
+metadata: { name: kv-bucket }
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      containers:
+        - name: nats
+          image: natsio/nats-box:0.19.2
+          command: [sh, -c, "nats -s kv-nats kv info bench >/dev/null 2>&1 || nats -s kv-nats kv add bench"]

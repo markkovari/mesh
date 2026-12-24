@@ -1,0 +1,28 @@
+# One component; deploy.sh fills in NAME (blood, rust, ts) and IMAGE.
+apiVersion: v1
+kind: Service
+metadata: { name: kv-NAME }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: kv-NAME }
+spec:
+  rules:
+    - host: NAME.localhost
+      http: { paths: [{ path: /, pathType: Prefix, backend: { service: { name: kv-NAME, port: { name: http } } } }] }
+---
+apiVersion: runtime.wasmcloud.dev/v1alpha1
+kind: WorkloadDeployment
+metadata: { name: kv-NAME }
+spec:
+  replicas: 2
+  kubernetes: { service: { name: kv-NAME } }
+  template:
+    spec:
+      hostSelector: { hostgroup: default }
+      components: [{ name: kv, image: IMAGE }]
+      hostInterfaces:
+        - { namespace: wasi, package: http, interfaces: [handler], config: { host: NAME.localhost } }
+        - { namespace: wasmcloud, package: keyvalue, interfaces: [store], version: "0.2.0", config: { backend: nats } }
