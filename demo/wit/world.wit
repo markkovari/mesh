@@ -1,0 +1,14 @@
+package demo:hello;
+world app {
+  import wasi:cli/stdout@0.3.0;
+  export wasi:cli/run@0.3.0;
+  export add-numbers: async func(a: u32, b: u32) -> u32;
+}
+package wasi:cli@0.3.0 {
+  interface types { enum error-code { io, illegal-byte-sequence, pipe } }
+  interface stdout {
+    use types.{error-code};
+    write-via-stream: func(data: stream<u8>) -> future<result<_, error-code>>;
+  }
+  interface run { run: async func() -> result; }
+}

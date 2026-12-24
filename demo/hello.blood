@@ -1,0 +1,54 @@
+/// A WASI 0.3 component in plain Blood: no C shim, no rename step, no adapter.
+namespace hello
+
+extern service Stdout {
+    fn stream_new() -> u64 = "wasi:cli/stdout@0.3.0#[stream-new-0]write-via-stream";
+    fn write_via_stream(readable: u32) -> u32 = "wasi:cli/stdout@0.3.0#write-via-stream";
+    fn stream_write(writable: u32, data: [u8]) -> u32 = "wasi:cli/stdout@0.3.0#[async-lower][stream-write-0]write-via-stream";
+    fn drop_writable(writable: u32) = "wasi:cli/stdout@0.3.0#[stream-drop-writable-0]write-via-stream";
+    fn drop_result(result: u32) = "wasi:cli/stdout@0.3.0#[future-drop-readable-1]write-via-stream";
+}
+
+extern service Task {
+    fn set_new() -> u32 = "$$root#[waitable-set-new]";
+    fn set_drop(set: u32) = "$$root#[waitable-set-drop]";
+    fn join(waitable: u32, set: u32) = "$$root#[waitable-join]";
+    fn context_set(value: u32) = "$$root#[context-set-0]";
+    fn context_get() -> u32 = "$$root#[context-get-0]";
+    fn run_return(result: i32) = "[export]wasi:cli/run@0.3.0#[task-return]run";
+}
+
+const BLOCKED: u32 = 0xffff_ffff
+const EXIT: u32 = 0
+const WAIT: u32 = 2
+
+fn finish(writable: u32) -> u32 needs { Stdout, Task } {
+    Stdout.drop_writable(writable)
+    Task.run_return(0)
+    EXIT
+}
+
+@export("[async-lift]wasi:cli/run@0.3.0#run")
+pub fn run() -> u32 needs { Stdout, Task } {
+    let ends = Stdout.stream_new()
+    let writable = (ends >> 32).to_u32()
+    Stdout.drop_result(Stdout.write_via_stream((ends & 0xffff_ffff).to_u32()))
+    if Stdout.stream_write(writable, "hello from pure Blood on WASI 0.3\n") != BLOCKED { return finish(writable) }
+    let set = Task.set_new()
+    Task.join(writable, set)
+    Task.context_set(set)
+    WAIT | (set << 4)
+}
+
+/// The host calls this when the pending write settles.
+@export("[callback][async-lift]wasi:cli/run@0.3.0#run")
+pub fn run_callback(event: u32, waitable: u32, code: u32) -> u32 needs { Stdout, Task } {
+    Task.join(waitable, 0)
+    Task.set_drop(Task.context_get())
+    finish(waitable)
+}
+
+@export("add-numbers")
+pub fn add_numbers(a: u32, b: u32) -> u32 { a + b }
+
+test "add" { assert add_numbers(2, 40) == 42 }

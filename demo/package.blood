@@ -1,0 +1,8 @@
+Package {
+    name: "hello"
+    src: "."
+    entry: "hello"
+    deps: []
+    caps: []
+    ffi: Ffi { symbols: ["wasi:cli/*", "[export]wasi:cli/*", "$$root#*", "[async-lift]*", "[callback]*", "add-numbers"] }
+}
