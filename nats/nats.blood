@@ -1,0 +1,207 @@
+/// The NATS client protocol, without a socket: build commands, parse what the server sends.
+namespace nats
+
+@derive(Copy)
+pub enum Kind { Partial, Info, Msg, Ping, Err, Other }
+
+/// One server frame. Pairs are `from, to` offsets into the parsed buffer; the next frame starts at `end`.
+pub struct Frame {
+    pub kind: Kind,
+    pub end: u64,
+    pub subject: (u64, u64),
+    pub reply: (u64, u64),
+    pub headers: (u64, u64),
+    pub body: (u64, u64),
+}
+
+fn frame(kind: Kind, end: u64) -> Frame {
+    Frame { kind: kind, end: end, subject: (0, 0), reply: (0, 0), headers: (0, 0), body: (0, 0) }
+}
+
+/// Offset of the CRLF at or after `from`, or the length when there is none yet.
+fn line_end(buf: [u8], from: u64) -> u64 {
+    let at = from
+    while at + 1 < buf.len {
+        if buf[at] == '\r' && buf[at + 1] == '\n' { return at }
+        at += 1
+    }
+    buf.len
+}
+
+fn same(a: [u8], b: [u8]) -> bool { std.bytes.cmp(a, b) is .Equal }
+
+pub fn starts(buf: [u8], from: u64, word: [u8]) -> bool {
+    from + word.len <= buf.len && same(buf[from..from + word.len], word)
+}
+
+/// A decimal number, or 0 when `text` is not one.
+pub fn number(text: [u8]) -> u64 {
+    let n: u64 = 0
+    if text.len > 18 { return 0 }
+    for b in text {
+        if b < '0' || b > '9' { return 0 }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    n
+}
+
+/// The space-separated word that starts at `at`, which moves past it.
+fn word(buf: [u8], mut at: u64, to: u64) -> (u64, u64) {
+    while at < to && buf[at] == ' ' { at += 1 }
+    let from = at
+    while at < to && buf[at] != ' ' { at += 1 }
+    (from, at)
+}
+
+pub fn parse(buf: [u8]) -> Frame {
+    let line = line_end(buf, 0)
+    if line == buf.len { return frame(.Partial, 0) }
+    if starts(buf, 0, "PING") { return frame(.Ping, line + 2) }
+    if starts(buf, 0, "INFO") { return frame(.Info, line + 2) }
+    if starts(buf, 0, "-ERR") {
+        let err = frame(.Err, line + 2)
+        err.body = (0, line)
+        return err
+    }
+    let headed = starts(buf, 0, "HMSG ")
+    if !headed && !starts(buf, 0, "MSG ") { return frame(.Other, line + 2) }
+
+    // MSG subject sid [reply] size | HMSG subject sid [reply] header-size size
+    let at: u64 = if headed { 5 } else { 4 }
+    let subject = word(buf, mut at, line)
+    word(buf, mut at, line)
+    let a = word(buf, mut at, line)
+    let b = word(buf, mut at, line)
+    let c = word(buf, mut at, line)
+    let reply: (u64, u64) = (0, 0)
+    let head: u64 = 0
+    let size: u64 = 0
+    if headed {
+        if c.0 == c.1 {
+            head = number(buf[a.0..a.1])
+            size = number(buf[b.0..b.1])
+        } else {
+            reply = a
+            head = number(buf[b.0..b.1])
+            size = number(buf[c.0..c.1])
+        }
+    } else if b.0 == b.1 { size = number(buf[a.0..a.1]) } else {
+        reply = a
+        size = number(buf[b.0..b.1])
+    }
+    let from = line + 2
+    if head > size || from + size + 2 > buf.len { return frame(.Partial, 0) }
+    Frame { kind: .Msg, end: from + size + 2, subject: subject, reply: reply, headers: (from, from + head), body: (from + head, from + size) }
+}
+
+/// The status in a header block's first line (`NATS/1.0 404 ...`), or 0.
+pub fn status(headers: [u8]) -> u64 {
+    if headers.len < 12 || headers[8] != ' ' { 0 } else { number(headers[9..12]) }
+}
+
+/// A header's value, empty when absent.
+pub fn header(headers: [u8], name: [u8]) -> [u8] {
+    let at = line_end(headers, 0)
+    while at + 2 < headers.len {
+        let from = at + 2
+        at = line_end(headers, from)
+        let value = from + name.len
+        if starts(headers, from, name) && value < at && headers[value] == ':' {
+            value += 1
+            while value < at && headers[value] == ' ' { value += 1 }
+            return headers[value..at]
+        }
+    }
+    headers[0..0]
+}
+
+/// Whether `text` is safe inside a subject: what NATS KV allows in a key, so no spaces, CRLF or wildcards.
+pub fn safe(text: [u8]) -> bool {
+    if text.len == 0 || text[0] == '.' || text[text.len - 1] == '.' { return false }
+    for b in text {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '/' || b == '='
+        if !ok { return false }
+    }
+    true
+}
+
+/// `PUB`, or `HPUB` when `headers` (`Name: value\r\n` lines) is not empty. `reply` may be empty.
+pub fn publish(mut out: std.bytes.Bytes, subject: [u8], reply: [u8], headers: [u8], body: [u8]) {
+    let head: u64 = if headers.len == 0 { 0 } else { headers.len + 12 }
+    out.push_bytes(if head == 0 { "PUB " } else { "HPUB " })
+    out.push_bytes(subject)
+    out.push_bytes(" ")
+    if reply.len != 0 {
+        out.push_bytes(reply)
+        out.push_bytes(" ")
+    }
+    if head != 0 {
+        out.push_u64(head)
+        out.push_bytes(" ")
+    }
+    out.push_u64(head + body.len)
+    out.push_bytes("\r\n")
+    if head != 0 {
+        out.push_bytes("NATS/1.0\r\n")
+        out.push_bytes(headers)
+        out.push_bytes("\r\n")
+    }
+    out.push_bytes(body)
+    out.push_bytes("\r\n")
+}
+
+/// The opening command. A token that could break out of its JSON string is left out.
+pub fn connect(mut out: std.bytes.Bytes, token: [u8]) {
+    out.push_bytes("CONNECT {\"verbose\":false,\"headers\":true,\"no_responders\":true")
+    if safe(token) {
+        out.push_bytes(",\"auth_token\":\"")
+        out.push_bytes(token)
+        out.push_bytes("\"")
+    }
+    out.push_bytes("}\r\n")
+}
+
+/// `queue` may be empty.
+pub fn subscribe(mut out: std.bytes.Bytes, subject: [u8], queue: [u8], sid: u64) {
+    out.push_bytes("SUB ")
+    out.push_bytes(subject)
+    out.push_bytes(" ")
+    if queue.len != 0 {
+        out.push_bytes(queue)
+        out.push_bytes(" ")
+    }
+    out.push_u64(sid)
+    out.push_bytes("\r\n")
+}
+
+test "a message is whole or partial" {
+    let whole = "MSG a.b 1 in.box 5\r\nhello\r\nPING\r\n"
+    let f = parse(whole)
+    assert f.kind is .Msg
+    assert whole[f.body.0..f.body.1] == "hello"
+    assert whole[f.reply.0..f.reply.1] == "in.box"
+    assert parse(whole[f.end..whole.len]).kind is .Ping
+    for n in 0..f.end { assert parse(whole[0..n]).kind is .Partial }
+}
+
+test "headers carry a status and values" {
+    let miss = "HMSG in 1 28 28\r\nNATS/1.0 404 Not Found\r\n\r\n\r\n\r\n"
+    let f = parse(miss)
+    assert f.kind is .Msg
+    assert status(miss[f.headers.0..f.headers.1]) == 404
+    let head = "NATS/1.0\r\nNats-Sequence: 7\r\nKV-Operation: DEL\r\n\r\n"
+    assert status(head) == 0
+    assert same(header(head, "KV-Operation"), "DEL")
+    assert same(header(head, "Missing"), "")
+}
+
+test "what is published parses back" {
+    let out = std.bytes.Bytes.new()
+    publish(mut out, "s", "r", "A: b\r\n", "body")
+    assert same(out.view_of(), "HPUB s r 18 22\r\nNATS/1.0\r\nA: b\r\n\r\nbody\r\n")
+}
+
+test "tokens cannot smuggle protocol" {
+    assert safe("a/b-c_1.d=")
+    assert !safe("") && !safe("a b") && !safe("a\r\nPUB x 0") && !safe("a.>") && !safe("*") && !safe(".a")
+}

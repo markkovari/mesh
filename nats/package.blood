@@ -1,0 +1,1 @@
+Package { name: "nats", src: ".", deps: [], caps: [] }
