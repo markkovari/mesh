@@ -22,4 +22,7 @@ wac compose pipeline/pipeline.wac -o build/pipeline.wasm \
 
 component kv/blood kv kv/wit kv
 mv build/kv.wasm build/kv_blood.wasm
+# Not wasm32-wasip2: its std would add WASI 0.2 imports.
+cargo build -q --release --target wasm32-unknown-unknown --manifest-path kv/rust/Cargo.toml --target-dir build/target
+wasm-tools component new build/target/wasm32-unknown-unknown/release/kv_rust.wasm -o build/kv_rust.wasm
 echo "wasmtime run build/hello.wasm; wasmtime run build/pipeline.wasm"
