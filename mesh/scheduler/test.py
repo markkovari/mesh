@@ -1,0 +1,93 @@
+"""End-to-end test of the scheduler and its app files, with real hosts. Needs the same as bench.py: python3 mesh/scheduler/test.py"""
+import json, pathlib, sys, time, urllib.request
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import bench
+from bench import NATS, REGISTRY, ROOT, app, code, put, routed, routes, running, until
+
+failed = 0
+
+
+def check(what, ok):
+    global failed
+    failed += not ok
+    print("ok  " if ok else "FAIL", what, flush=True)
+
+
+def soon(what, test, limit=15):
+    check(what, until(what, test, limit) is not None)
+
+
+def steadily(what, test, seconds=7):
+    end = time.time() + seconds
+    ok = True
+    while ok and time.time() < end:
+        ok = test()
+        time.sleep(0.1)
+    check(what, ok)
+
+
+def text(name, path):
+    return urllib.request.urlopen(urllib.request.Request(f"http://{bench.WEB}{path}", headers={"Host": f"{name}.localhost"}), timeout=5).read().decode()
+
+
+def ids(name):
+    return sorted(k for k in bench.placements() if k.split(".", 1)[1][:-13] == name)
+
+
+def restart_scheduler():
+    running["scheduler"].kill()
+    running["scheduler"].wait()
+    bench.spawn("scheduler", ROOT / "build/scheduler", NATS_ADDR=f"127.0.0.1:{NATS}", ROUTES=str(routes))
+
+
+bench.up()
+try:
+    bench.push("probe:1", ROOT / "build/probe.wasm")
+    bench.push("blood:1", ROOT / "build/kv_blood.wasm")
+    http = ["http"]
+    probe = lambda greeting="hi \"you\"", **more: app("probe:1", interfaces=http, environment={"GREETING": greeting, "TARGET": REGISTRY}, **more)
+
+    put([("probe", probe())])
+    soon("an app starts", lambda: code("probe", "/env") == 200)
+    check("its environment arrives", text("probe", "/env") == 'hi "you"')
+    check("it can reach nothing by default", code("probe", "/fetch") == 502)
+    put([("probe", probe(allowedHosts=[f"http://{REGISTRY}"]))])
+    soon("allowedHosts opens what it names", lambda: code("probe", "/fetch") not in (0, 404, 502))
+    put([("probe", probe(allowedHosts=["http://127.0.0.1:1"]))])
+    soon("and only that", lambda: code("probe", "/fetch") == 502)
+
+    soon("older versions stop", lambda: len(ids("probe")) == 1)
+    before = ids("probe")
+    put([("probe", probe(allowedHosts=["http://127.0.0.1:1"], copies={"min": 1, "max": 2}))])
+    steadily("changing the limits restarts nothing", lambda: ids("probe") == before and code("probe", "/env") == 200)
+    put([("probe.copies", "9")])
+    soon("the copy count stays within them", lambda: len(routed()["probe"]) == 2)
+    steadily("even later", lambda: len(routed()["probe"]) == 2 and len(ids("probe")) == 2, 3)
+    before = ids("probe")
+
+    put([("probe", probe("new").replace("allowed", "alowed").replace('"interfaces"', '"interface"'))])
+    steadily("a refused file changes nothing", lambda: code("probe", "/env") == 200 and ids("probe") == before)
+    restart_scheduler()
+    steadily("not even after the scheduler restarts", lambda: code("probe", "/env") == 200 and ids("probe") == before, 10)
+    lost = routed()["probe"][0]
+    host = f"host{lost[-1]}"
+    running[host].kill()
+    running[host].wait()
+    soon("and the good version still moves off a dead host", lambda: lost not in routed().get("probe", [lost]) and code("probe", "/env") == 200, 20)
+    bench.host(int(lost[-1]))
+    put([("probe", probe("fixed"))])
+    soon("a corrected file is taken", lambda: code("probe", "/env") == 200 and text("probe", "/env") == "fixed")
+
+    put([("aaa", app("blood:1", host="probe.localhost"))])
+    steadily("another app cannot take its host name", lambda: text("probe", "/env") == "fixed" and not ids("aaa"))
+    put([("other", app("blood:1", host="shop.localhost"))])
+    soon("an app can have its own", lambda: code("shop") == 400)
+    put([("other", app("blood:1", interfaces=http, host="shop.localhost"))])
+    soon("a host refuses an app that uses an interface it does not list", lambda: "matching implementation was not found" in (bench.work / "scheduler.log").read_text())
+    steadily("and the version before it keeps serving", lambda: code("shop") == 400, 5)
+    put([("other", None), ("aaa", None), ("probe", None)])
+    soon("removed apps are gone", lambda: not bench.placements() and not routed())
+finally:
+    print((bench.work / "scheduler.log").read_text().count("refused"), "refusals logged")
+    bench.down()
+sys.exit(failed != 0)

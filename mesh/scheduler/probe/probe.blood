@@ -1,0 +1,49 @@
+/// For test.py: `/env` answers with $$GREETING, anything else with the status of GET http://$$TARGET/, or 502 if that is not allowed.
+namespace probe
+
+extern service Client {
+    fn new(headers: u32, has_contents: u32, contents: u32, trailers: u32, has_options: u32, options: u32, mut out: wasi.Pair) = "wasi:http/types@0.3.2#[static]request.new";
+    fn set_scheme(request: u32, some: u32, tag: u32, name: u32, len: u32) -> u32 = "wasi:http/types@0.3.2#[method]request.set-scheme";
+    fn set_authority(request: u32, some: u32, name: [u8]) -> u32 = "wasi:http/types@0.3.2#[method]request.set-authority";
+    fn set_path(request: u32, some: u32, path: [u8]) -> u32 = "wasi:http/types@0.3.2#[method]request.set-path-with-query";
+    fn trailers_new() -> u64 = "wasi:http/types@0.3.2#[future-new-1][static]request.new";
+    fn trailers_write(writable: u32, value: wasi.Out) -> u32 = "wasi:http/types@0.3.2#[async-lower][future-write-1][static]request.new";
+    fn trailers_drop(writable: u32) = "wasi:http/types@0.3.2#[future-drop-writable-1][static]request.new";
+    fn sent_drop(sent: u32) = "wasi:http/types@0.3.2#[future-drop-readable-2][static]request.new";
+    fn send(request: u32, mut out: wasi.Out) -> u32 = "wasi:http/client@0.3.2#[async-lower]send";
+    fn status(response: u32) -> u32 = "wasi:http/types@0.3.2#[method]response.get-status-code";
+    fn response_drop(response: u32) = "wasi:http/types@0.3.2#[resource-drop]response";
+}
+
+fn fetch(target: [u8]) -> u32 needs { Client, wasi.Http, wasi.Task } {
+    let trailers = Client.trailers_new()
+    let made = wasi.pair()
+    Client.new(wasi.Http.fields(), 0, 0, wasi.low(trailers), 0, 0, mut made)
+    Client.sent_drop(made.b)
+    // Case 0 of `scheme`: HTTP.
+    Client.set_scheme(made.a, 1, 0, 0, 0)
+    Client.set_authority(made.a, 1, target)
+    Client.set_path(made.a, 1, "/")
+    let result = wasi.out()
+    let started = Client.send(made.a, mut result)
+    wasi.settle(Client.trailers_write(wasi.high(trailers), wasi.out()), wasi.high(trailers))
+    Client.trailers_drop(wasi.high(trailers))
+    wasi.finish(started)
+    if result.a & 255 != 0 { return 502 }
+    let status = Client.status(wasi.low(result.b))
+    Client.response_drop(wasi.low(result.b))
+    status
+}
+
+@export("[async-lift]wasi:http/handler@0.3.2#handle")
+pub fn handle(request: u32) -> u32 needs { Client, wasi.Heap, wasi.Env, wasi.Task, wasi.Http } {
+    let r = wasi.read(request)
+    if std.bytes.cmp(r.path, "/env") is .Equal { wasi.respond(wasi.Reply { status: 200, body: wasi.env("GREETING") }) } else { wasi.respond(wasi.only(fetch(wasi.env("TARGET")))) }
+    0
+}
+
+@export("[callback][async-lift]wasi:http/handler@0.3.2#handle")
+pub fn handle_callback(event: u32, waitable: u32, code: u32) -> u32 { 0 }
+
+@export("cabi_realloc")
+pub fn cabi_realloc(at: u32, old: u32, align: u32, size: u32) -> u32 needs { wasi.Heap } { wasi.Heap.realloc(at, size) }

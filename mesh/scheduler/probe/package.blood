@@ -1,0 +1,8 @@
+Package {
+    name: "probe"
+    src: "."
+    entry: "probe"
+    deps: [Dep { name: "wasi", source: .Path { path: "../../../wasi" }, allow_ffi: true }]
+    caps: []
+    ffi: Ffi { symbols: ["wasi:http/*", "[async-lift]wasi:http/handler@0.3.2#handle", "[callback][async-lift]wasi:http/handler@0.3.2#handle", "cabi_realloc"] }
+}
