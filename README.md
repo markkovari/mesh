@@ -21,7 +21,7 @@ TypeScript.
 
 ## Build
 
-Needs macOS on Apple silicon (Linux is untested for building), `git`, [`blood`](https://github.com/anomalyco/blood),
+Needs macOS on Apple silicon or x86-64 Linux (see [ci.yml](.github/workflows/ci.yml)), `git`, [`blood`](https://github.com/anomalyco/blood),
 LLVM 22, `wasm-ld`, `wasm-tools`, `wac`, `npm`, and `cargo` with the targets `wasm32-wasip2` and `wasm32-unknown-unknown`.
 
 ```sh
