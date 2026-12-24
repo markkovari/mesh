@@ -312,6 +312,42 @@ fn restarts(mut r: Rig) -> u64 needs { std.sys.Net, std.sys.Process, std.sys.Clo
     t.failed
 }
 
+/// Many requests at once: none may fail, and connections must be used again. A new one for every request works until the
+/// machine is out of ports, which may take longer than this test.
+fn load(mut r: Rig) -> u64 needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Broken } {
+    let t = Tally { failed: 0 }
+    r.push("blood:1", "build/kv_blood.wasm")?
+    let names = named("a", 0, 10)
+    r.deploy(names, "blood:1", 1)
+    for _ in 0..50 { let _ = answer(ask(r.at(18091), "GET", "a0.localhost", "/", ""), 2000) }
+    let before = r.closed()
+    let linux = sh("command -v ss").ok
+    if linux { t.check("closed connections can be counted", before >= 50) }
+    let rows: Vec<Row> = []
+    for size in [100u64, 100_000] { for op in ["get", "put"] {
+        // Go on without this one: how many connections were used up says why.
+        try { cell(mut rows, "load", "10 apps", names, size, op, 32, r.web())? } catch { Broken { why } => t.check("k6 can run: ${text(why[0..if why.len() < 400 { why.len() } else { 400 }])}", false) }
+    } }
+    let after = r.closed()
+    let closed = if after > before { after - before } else { 0 }
+    let failed: u64 = 0
+    let total: u64 = 0
+    for w in rows {
+        failed += w.failed
+        total += w.total
+    }
+    say("     ${total} requests, ${failed} failed, ${if linux { "${closed}" } else { "an unknown number of" }} connections to the hosts used up")
+    t.check("no request fails under load", failed == 0 && total > 1000)
+    if linux { t.check("connections to the hosts are used again", closed < total / 20) }
+    t.failed
+}
+
+/// Connections to the hosts that were closed in the last minute. Only Linux tells: macOS does not list them.
+fn Rig.closed(r: Rig) -> u64 needs { std.sys.Process } {
+    let ports = "${18091 + r.ports}|${18092 + r.ports}|${18093 + r.ports}"
+    nats.number(std.text.trim(sh("ss -Htan state time-wait | grep -cE ':(${ports})( |$)'").out))
+}
+
 fn random_body() -> Vec<u8> needs { std.sys.Random } fails { Broken } {
     try { std.sys.Random.bytes(300_000)? } catch { _ => fail Broken { why: "no random bytes" } }
 }
